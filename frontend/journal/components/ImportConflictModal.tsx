@@ -38,6 +38,9 @@ export interface KlineTimeBlock {
 }
 
 export interface KlineImportPreview {
+  symbol: string;
+  targetFile: string;
+  availableSymbols?: string[];
   summary: {
     total: number;
     existingTotal: number;
@@ -101,12 +104,18 @@ export default function ImportConflictModal({
   onCancel,
   onConfirmOrders,
   onConfirmKline,
+  onChangeKlineSymbol,
 }: {
   state: ImportModalState;
   busy: boolean;
   onCancel: () => void;
   onConfirmOrders: (file: File, decisions: OrderImportDecisions) => Promise<void>;
-  onConfirmKline: (content: string, blockDecisions: Record<string, KlineBlockDecision>) => Promise<void>;
+  onConfirmKline: (
+    content: string,
+    symbol: string,
+    blockDecisions: Record<string, KlineBlockDecision>,
+  ) => Promise<void>;
+  onChangeKlineSymbol?: (symbol: string) => Promise<void>;
 }) {
   const [orderBlockDecisions, setOrderBlockDecisions] = useState<
     Record<string, { importNew: boolean; conflictAction: BlockConflictAction }>
@@ -215,7 +224,7 @@ export default function ImportConflictModal({
         itemDecisions: orderItemDecisions,
       });
     } else {
-      await onConfirmKline(state.content, klineBlockDecisions);
+      await onConfirmKline(state.content, state.preview.symbol, klineBlockDecisions);
     }
   }
 
@@ -228,8 +237,9 @@ export default function ImportConflictModal({
           <div>
             <h3>{state.kind === "orders" ? "成交记录增量导入预览" : "K 线历史增量导入预览"}</h3>
             <p className="import-modal-subtitle">
-              文件：{state.fileName} · 共 {summary.total} {state.kind === "orders" ? "笔订单" : "根 K 线"} · 切分为{" "}
-              {summary.blocks} 个时间块
+              文件：{state.fileName}
+              {state.kind === "kline" ? ` → 目标文件：${state.preview.targetFile}` : ""} · 共 {summary.total}{" "}
+              {state.kind === "orders" ? "笔订单" : "根 K 线"} · 切分为 {summary.blocks} 个时间块
             </p>
           </div>
           <div className="import-summary-badges">
@@ -240,6 +250,28 @@ export default function ImportConflictModal({
         </header>
 
         <div className="import-presets">
+          {state.kind === "kline" ? (
+            <label className="import-select-label">
+              目标品种：
+              <select
+                aria-label="选择目标品种"
+                value={state.preview.symbol}
+                disabled={busy}
+                onChange={(e) => {
+                  const nextSym = e.target.value;
+                  setKlineBlockDecisions({});
+                  setExpanded({});
+                  if (onChangeKlineSymbol) void onChangeKlineSymbol(nextSym);
+                }}
+              >
+                {(state.preview.availableSymbols ?? ["MES", "MNQ", "MYM", "M2K", "MGC", "MCL", "NQ"]).map((sym) => (
+                  <option key={sym} value={sym}>
+                    {sym}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <span className="import-presets-label">快捷策略：</span>
           <button type="button" className="ghost" onClick={() => applyGlobalPreset("safe")} disabled={busy}>
             安全增量（只导入新增，跳过重叠/冲突）

@@ -40,7 +40,7 @@
     staticBase + "/pine_runtime.js?v=62",
     staticBase + "/pine_drawings.js?v=19",
     staticBase + "/pine_editor.js?v=14",
-    staticBase + "/trade_marks.js?v=9"
+    staticBase + "/trade_marks.js?v=11"
   ].forEach(function (src) {
     document.write('<script type="text/javascript" src="' + src + '\"><\/script>');
   });
@@ -144,14 +144,44 @@
   window.__tradeMarks = launchMarks;
   window.__pendingJournalTrade = null;
 
+  function journalSymbolRoot(raw) {
+    var s = String(raw || "").trim();
+    if (s.indexOf(":") >= 0) s = s.split(":")[1];
+    return s.split(/[\s.]+/)[0].toUpperCase();
+  }
+
   function journalChartSymbol(raw) {
-    var token = String(raw || "").trim().split(/[\s.]+/)[0].toUpperCase();
+    var token = journalSymbolRoot(raw);
     return token ? ("LOCAL:" + token) : "";
   }
 
   function journalTrades(value) {
     if (Array.isArray(value)) return value.filter(Boolean);
     return value ? [value] : [];
+  }
+
+  function enableAutoScale(chart) {
+    try {
+      if (!chart || typeof chart.getPanes !== "function") return;
+      var panes = chart.getPanes() || [];
+      var mainPane = panes[0];
+      if (!mainPane) return;
+      var scales = [];
+      if (typeof mainPane.getMainSourcePriceScale === "function") {
+        var mainScale = mainPane.getMainSourcePriceScale();
+        if (mainScale) scales.push(mainScale);
+      }
+      if (!scales.length && typeof mainPane.getRightPriceScales === "function") {
+        scales = mainPane.getRightPriceScales() || [];
+      }
+      scales.forEach(function (ps) {
+        try {
+          if (ps && typeof ps.setAutoScale === "function" && (!ps.isAutoScale || !ps.isAutoScale())) {
+            ps.setAutoScale(true);
+          }
+        } catch (ePs) { /* ignore */ }
+      });
+    } catch (eAuto) { /* ignore */ }
   }
 
   function focusJournalTrade(tradeOrTrades) {
@@ -177,6 +207,7 @@
     }
     window.__pendingJournalTrade = null;
     function draw() {
+      enableAutoScale(chart);
       if (window.TradeMarks && typeof window.TradeMarks.show === "function") {
         window.TradeMarks.show(chart, trades);
       }
@@ -186,14 +217,30 @@
     var resolution = "";
     try { current = String(chart.symbol() || ""); } catch (eSym) { /* ignore */ }
     try { resolution = String(chart.resolution() || ""); } catch (eRes0) { /* ignore */ }
-    var root = symbol.indexOf(":") >= 0 ? symbol.split(":")[1] : symbol;
-    // 成交标注不依赖 setSymbol / setResolution 的 dataReady。
-    // 行情请求挂起时那个回调不会执行，绘制就会被跳过。
-    if (symbol && current.toUpperCase().indexOf(root) === -1) {
-      try { chart.setSymbol(symbol, { dataReady: draw }); } catch (eSet) { /* ignore */ }
-    }
-    if (resolution !== "1") {
-      try { chart.setResolution("1", { dataReady: draw }); } catch (eRes) { /* ignore */ }
+    var root = journalSymbolRoot(symbol);
+    var currentRoot = journalSymbolRoot(current);
+    var needSymbol = !!(symbol && currentRoot !== root);
+    var needRes = resolution !== "1";
+    // 切换品种或周期时先清掉旧标记，再用 widget.setSymbol 原子切换品种+1分钟周期。
+    if (needSymbol || needRes) {
+      if (window.TradeMarks && typeof window.TradeMarks.clear === "function") {
+        window.TradeMarks.clear(chart);
+      }
+      var switched = false;
+      if (needSymbol && typeof widget.setSymbol === "function") {
+        try {
+          widget.setSymbol(symbol, "1", draw);
+          switched = true;
+        } catch (eWidgetSet) { /* fallback below */ }
+      }
+      if (!switched) {
+        if (needSymbol) {
+          try { chart.setSymbol(symbol, { dataReady: draw }); } catch (eSet) { /* ignore */ }
+        }
+        if (needRes) {
+          try { chart.setResolution("1", { dataReady: draw }); } catch (eRes) { /* ignore */ }
+        }
+      }
     }
     draw();
   }
@@ -202,6 +249,19 @@
     if (event.origin !== window.location.origin) return;
     var data = event.data || {};
     if (data.type === "journal:focus-order") focusJournalTrade(data.trades && data.trades.length ? data.trades : data.trade);
+    if (data.type === "journal:kline-updated") {
+      var updatedRoot = journalSymbolRoot(data.symbol);
+      var w = window.tvWidget;
+      try {
+        var ac = w && (typeof w.activeChart === "function" ? w.activeChart() : w.chart());
+        if (ac && (!updatedRoot || journalSymbolRoot(ac.symbol()) === updatedRoot)) {
+          if (typeof ac.resetData === "function") ac.resetData();
+        }
+      } catch (eReset) { /* ignore */ }
+      if (window.__tradeMarks && window.__tradeMarks.length) {
+        focusJournalTrade(window.__tradeMarks);
+      }
+    }
     if (data.type === "journal:panel-visible") {
       setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 50);
     }
@@ -553,8 +613,9 @@
       });
   }
 
-  // 指标持久化：刷新前有什么指标，刷新后就恢复什么指标（不含库自动添加的成交量）
+  // 指标持久化：刷新前有什么指标，刷新后就恢复什么指标（不含库自动添加的成交量）；并默认开启 EMA 20
   var STUDIES_KEY = "tv_chart_studies_v1";
+  var DEFAULT_EMA_STUDY = { name: "Moving Average Exponential", inputs: { length: 20 } };
   function normalizeStudyInputsForCreate(values) {
     var out = {};
     (values || []).forEach(function (row) {
@@ -627,9 +688,20 @@
       if (window.__restoreStudiesDone) return;
       window.__restoreStudiesDone = true;
       var raw = localStorage.getItem(STUDIES_KEY);
-      if (!raw) return;
       var lastTitle = window.__pineLastStudyTitle || null;
-      var list = JSON.parse(raw) || [];
+      var list = [];
+      if (raw) {
+        try {
+          var parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) list = parsed;
+        } catch (eParse) { list = []; }
+      }
+      var hasDefaultEma = list.some(function (it) {
+        return it && String(it.name) === DEFAULT_EMA_STUDY.name;
+      });
+      if (!hasDefaultEma) {
+        list = [DEFAULT_EMA_STUDY].concat(list);
+      }
       var done = false;
       function doRestore() {
         if (done) return;
@@ -640,7 +712,7 @@
           (existing || []).forEach(function (st) {
             if (st && st.name) names[String(st.name)] = true;
           });
-          var createdAny = false;
+          var needsReset = false;
           var seen = {};
           list.forEach(function (it) {
             if (!it || !it.name) return;
@@ -652,7 +724,7 @@
             if (names[nm]) return;
             try {
               var created = chart.createStudy(it.name, false, false, it.inputs || {});
-              createdAny = true;
+              if (nm !== DEFAULT_EMA_STUDY.name) needsReset = true;
               if (created && typeof created.then === "function") {
                 created.then(function (id) { repairStudyPane(chart, id); }, function () { /* ignore stale/unsupported study */ });
               }
@@ -661,7 +733,7 @@
           // 数据就绪时创建的指标，Charting Library 的 Study Engine 可能只执行最后一根 bar
           // （历史逐根重放缺失，Pine 画线/标签全部堆在同一根）。
           // resetData() 触发引擎全量重放：指标重算全部历史 bar，画线/标签恢复逐根分布。
-          if (createdAny) {
+          if (needsReset) {
             setTimeout(function () {
               try { if (typeof chart.resetData === "function") chart.resetData(); } catch (eReset) { /* ignore */ }
             }, 400);
@@ -1873,6 +1945,8 @@
     widget.onChartReady(function () {
       if (window.tvWidget !== widget) return; // 旧 widget 的回调忽略
       var c = widget.chart();
+      enableAutoScale(c);
+      setTimeout(function () { enableAutoScale(c); }, 500);
       // 对齐官网数据窗口：初始视口覆盖最近一个完整交易日（约 7h），
       // 触发图表库加载更早历史，让 EMA20/微通道按当天完整 bar 计算，避免因数据窗口
       // 不同导致指标画线与官方不一致（如通道形成位置漂移）。
@@ -1926,6 +2000,7 @@
           var sym = c.symbol() || window.__chartState.symbol;
           window.__chartState.symbol = sym;
           persistChartLocation();
+          enableAutoScale(c);
         });
         c.onIntervalChanged().subscribe(null, function () {
           var res = normInterval(c.resolution() || "1D");
@@ -1966,6 +2041,7 @@
       var restoreAfterData = function () {
         if (restoredAfterData) return;
         restoredAfterData = true;
+        enableAutoScale(c);
         setTimeout(function () { restoreLineTools(c); }, 80);
         restoreStudies(c);
       };

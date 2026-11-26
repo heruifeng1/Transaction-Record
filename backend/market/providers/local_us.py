@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -73,14 +74,47 @@ _LOCAL_SYMBOLS = {
     "US.NVDA": ("英伟达 (NVDA)", 100, 1, "NVIDIA Corporation", 0.0176, 0.0, 5020.0),
     "US.TSLA": ("特斯拉 (TSLA)", 100, 1, "Tesla Inc.", 0.0405, 0.0, 5020.0),
     "MES": ("MES 12-26 1分钟文件", 100, 25, "Micro E-mini S&P 500 Dec 2026", 1.0, 0.0, 0.0),
+    "MNQ": ("MNQ 12-26 1分钟文件", 100, 25, "Micro E-mini Nasdaq-100 Dec 2026", 1.0, 0.0, 0.0),
+    "MYM": ("MYM 1分钟文件", 1, 1, "Micro E-mini Dow", 1.0, 0.0, 0.0),
+    "M2K": ("M2K 1分钟文件", 10, 1, "Micro E-mini Russell 2000", 1.0, 0.0, 0.0),
+    "MGC": ("MGC 1分钟文件", 10, 1, "Micro Gold", 1.0, 0.0, 0.0),
+    "MCL": ("MCL 1分钟文件", 100, 1, "Micro Crude Oil", 1.0, 0.0, 0.0),
+    "NQ": ("NQ 1分钟文件", 100, 25, "E-mini Nasdaq-100", 1.0, 0.0, 0.0),
 }
 
-_FILE_SYMBOLS = {
-    "MES": "MES",
-    "MESZ6": "MES",
-    "MES1!": "MES",
-    "MESZ2026": "MES",
+_FILE_SYMBOL_ROOTS = ("MES", "MNQ", "MYM", "M2K", "MGC", "MCL", "NQ")
+_DEFAULT_FILENAMES = {
+    "MES": "MES 12-26.Last.txt",
+    "MNQ": "MNQ 12-26.Last.txt",
 }
+
+
+def normalize_file_symbol(raw: str) -> str:
+    """将文件名、合约名或 LOCAL: 前缀代码归一为本地 K 线品种根代码（如 MNQ 12-26.Last.txt -> MNQ）。"""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    if value.upper().startswith("LOCAL:"):
+        value = value[6:].strip()
+    value = value.replace("\\", "/").rsplit("/", 1)[-1]
+    value = re.sub(r"\.(?:last\.)?txt$", "", value, flags=re.IGNORECASE).strip()
+    if not value:
+        return ""
+    token = re.split(r"[\s.]+", value)[0].upper()
+    if token in _FILE_SYMBOL_ROOTS:
+        return token
+    stripped = re.sub(r"(?:1!|[FGHJKMNQUVXZ]\d{1,4})$", "", token)
+    if stripped in _FILE_SYMBOL_ROOTS:
+        return stripped
+    return ""
+
+
+def detect_symbol_from_filename(filename: str) -> str:
+    return normalize_file_symbol(filename) or "MES"
+
+
+def _is_file_symbol(symbol: str) -> bool:
+    return symbol in _FILE_SYMBOL_ROOTS
 
 
 def _short_res(resolution: str) -> str:
@@ -193,8 +227,9 @@ class LocalUSProvider(MarketDataProvider):
         value = str(symbol or "").strip().upper()
         if not value:
             return ""
-        if value in _FILE_SYMBOLS:
-            return _FILE_SYMBOLS[value]
+        file_sym = normalize_file_symbol(value)
+        if file_sym:
+            return file_sym
         if value in _ALIASES:
             return _ALIASES[value]
         if value in _LOCAL_SYMBOLS:
@@ -233,7 +268,7 @@ class LocalUSProvider(MarketDataProvider):
             "fractional": False,
             "currency_code": "USD",
             "volume_precision": 0,
-            "data_status": "streaming" if symbol not in _FILE_SYMBOLS.values() else "endofday",
+            "data_status": "streaming" if not _is_file_symbol(symbol) else "endofday",
         }
 
     def search(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
@@ -260,7 +295,7 @@ class LocalUSProvider(MarketDataProvider):
 
     def earliest_available_time(self, symbol: str) -> int | None:
         symbol = self.normalize_symbol(symbol)
-        if symbol in _FILE_SYMBOLS.values():
+        if _is_file_symbol(symbol):
             bars = _load_file_bars(symbol)
             if bars:
                 return int(bars[0]["time"]) // 1000
@@ -495,10 +530,10 @@ class LocalUSProvider(MarketDataProvider):
             )
         to_ms = int(to_ts) * 1000
         from_ms = int(from_ts) * 1000
-        if symbol in _FILE_SYMBOLS.values():
+        if _is_file_symbol(symbol):
             chain = _load_file_bars(symbol)
             if self._file_version_seen != _FILE_VERSION:
-                for k in [k for k in self._agg_cache if k[0] in _FILE_SYMBOLS.values()]:
+                for k in [k for k in self._agg_cache if _is_file_symbol(k[0])]:
                     self._agg_cache.pop(k, None)
                 self._file_version_seen = _FILE_VERSION
             if res != "1":
@@ -527,12 +562,12 @@ class LocalUSProvider(MarketDataProvider):
     def previous_bar_time(self, symbol: str, resolution: str, to_ts: int) -> int | None:
         """请求区间没有 K 线时，返回更早一根的时间（毫秒）。图表据此继续向前翻。"""
         symbol = self.normalize_symbol(symbol)
-        if symbol not in _FILE_SYMBOLS.values():
+        if not _is_file_symbol(symbol):
             return None
         res = _short_res(resolution)
         chain = _load_file_bars(symbol)
         if self._file_version_seen != _FILE_VERSION:
-            for k in [k for k in self._agg_cache if k[0] in _FILE_SYMBOLS.values()]:
+            for k in [k for k in self._agg_cache if _is_file_symbol(k[0])]:
                 self._agg_cache.pop(k, None)
             self._file_version_seen = _FILE_VERSION
         if res != "1":
@@ -551,7 +586,7 @@ class LocalUSProvider(MarketDataProvider):
         symbol = self.normalize_symbol(symbol)
         if not symbol:
             raise ProviderError("invalid LOCAL US symbol", retryable=False, code="bad_symbol")
-        if symbol in _FILE_SYMBOLS.values():
+        if _is_file_symbol(symbol):
             return _IdleKlineStream()
         return _LocalUSKlineStream(self, symbol, _short_res(resolution))
 
@@ -635,11 +670,19 @@ _FILE_LOCK = threading.Lock()
 _BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 
+def _bars_file_path(symbol: str = "MES") -> Path:
+    sym = normalize_file_symbol(symbol) or "MES"
+    env_specific = os.environ.get(f"TV_{sym}_BARS_FILE", "").strip()
+    if env_specific:
+        return Path(env_specific)
+    base_dir_cfg = os.environ.get("TV_BARS_DIR", "").strip()
+    base_dir = Path(base_dir_cfg) if base_dir_cfg else Path(__file__).resolve().parents[3]
+    filename = _DEFAULT_FILENAMES.get(sym, f"{sym}.Last.txt")
+    return base_dir / filename
+
+
 def _mes_bars_path() -> Path:
-    configured = os.environ.get("TV_MES_BARS_FILE", "").strip()
-    if configured:
-        return Path(configured)
-    return Path(__file__).resolve().parents[3] / "MES 12-26.Last.txt"
+    return _bars_file_path("MES")
 
 
 def parse_ninjatrader_bars_text(raw_text: str) -> dict[str, tuple[float, float, float, float, float]]:
@@ -662,8 +705,8 @@ def parse_ninjatrader_bars_text(raw_text: str) -> dict[str, tuple[float, float, 
     return rows
 
 
-def _read_existing_raw_bars() -> dict[str, tuple[float, float, float, float, float]]:
-    path = _mes_bars_path()
+def _read_existing_raw_bars(symbol: str = "MES") -> dict[str, tuple[float, float, float, float, float]]:
+    path = _bars_file_path(symbol)
     if not path.is_file():
         return {}
     text = path.read_text(encoding="utf-8")
@@ -788,15 +831,36 @@ def _segment_bar_blocks(
     return result_blocks
 
 
-def preview_mes_bars_import(raw_text: str, gap_hours: float = 2.0) -> dict[str, Any]:
+def _resolve_import_symbol(symbol: str | None = None, filename: str | None = None) -> str:
+    if symbol and str(symbol).strip():
+        norm = normalize_file_symbol(symbol)
+        if not norm:
+            raise ProviderError(f"暂不支持的本地 K 线品种: {symbol}", retryable=False, code="bad_symbol")
+        return norm
+    if filename and str(filename).strip():
+        return detect_symbol_from_filename(filename)
+    return "MES"
+
+
+def preview_bars_import(
+    raw_text: str,
+    symbol: str | None = None,
+    filename: str | None = None,
+    gap_hours: float = 2.0,
+) -> dict[str, Any]:
+    sym = _resolve_import_symbol(symbol, filename)
     incoming = parse_ninjatrader_bars_text(raw_text)
     with _FILE_LOCK:
-        existing = _read_existing_raw_bars()
+        existing = _read_existing_raw_bars(sym)
+        target_path = _bars_file_path(sym)
     blocks = _segment_bar_blocks(incoming, existing, gap_hours=gap_hours)
     public_blocks = []
     for blk in blocks:
         public_blocks.append({k: v for k, v in blk.items() if not k.startswith("_")})
     return {
+        "symbol": sym,
+        "targetFile": target_path.name,
+        "availableSymbols": list(_FILE_SYMBOL_ROOTS),
         "summary": {
             "total": len(incoming),
             "existingTotal": len(existing),
@@ -809,19 +873,29 @@ def preview_mes_bars_import(raw_text: str, gap_hours: float = 2.0) -> dict[str, 
     }
 
 
+def preview_mes_bars_import(raw_text: str, gap_hours: float = 2.0) -> dict[str, Any]:
+    return preview_bars_import(raw_text, symbol="MES", gap_hours=gap_hours)
+
+
 def _fmt_bar_num(value: float) -> str:
     if abs(value - round(value)) <= 1e-9:
         return str(int(round(value)))
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
-def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+def commit_bars_import(
+    raw_text: str,
+    block_decisions: dict[str, dict[str, Any]] | None = None,
+    symbol: str | None = None,
+    filename: str | None = None,
+) -> dict[str, Any]:
     global _FILE_VERSION
+    sym = _resolve_import_symbol(symbol, filename)
     incoming = parse_ninjatrader_bars_text(raw_text)
     decisions = block_decisions or {}
 
     with _FILE_LOCK:
-        existing = _read_existing_raw_bars()
+        existing = _read_existing_raw_bars(sym)
         blocks = _segment_bar_blocks(incoming, existing)
         merged = dict(existing)
 
@@ -850,7 +924,7 @@ def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, A
                 else:
                     skipped += 1
 
-        path = _mes_bars_path()
+        path = _bars_file_path(sym)
         path.parent.mkdir(parents=True, exist_ok=True)
         lines = [
             f"{stamp};{_fmt_bar_num(vals[0])};{_fmt_bar_num(vals[1])};{_fmt_bar_num(vals[2])};{_fmt_bar_num(vals[3])};{_fmt_bar_num(vals[4])}"
@@ -859,10 +933,12 @@ def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, A
         tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
         tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(tmp_path, path)
-        _FILE_CACHE.clear()
+        _FILE_CACHE.pop(sym, None)
         _FILE_VERSION += 1
 
     return {
+        "symbol": sym,
+        "targetFile": path.name,
         "inserted": inserted,
         "overwritten": overwritten,
         "skipped": skipped,
@@ -870,14 +946,19 @@ def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, A
     }
 
 
+def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    return commit_bars_import(raw_text, block_decisions=block_decisions, symbol="MES")
+
+
 def _load_file_bars(symbol: str) -> list[Bar]:
+    sym = normalize_file_symbol(symbol) or symbol
     with _FILE_LOCK:
-        cached = _FILE_CACHE.get(symbol)
+        cached = _FILE_CACHE.get(sym)
         if cached is not None:
             return cached
-        path = _mes_bars_path()
+        path = _bars_file_path(sym)
         if not path.is_file():
-            raise ProviderError(f"找不到 MES K 线文件: {path}", retryable=False, code="missing_file")
+            raise ProviderError(f"找不到 {sym} K 线文件，请先导入 {sym} 的 1 分钟 K 线数据", retryable=False, code="missing_file")
         bars: list[Bar] = []
         for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             line = raw.strip()
@@ -900,7 +981,7 @@ def _load_file_bars(symbol: str) -> list[Bar]:
         if not bars:
             raise ProviderError(f"{path.name} 没有 K 线", retryable=False, code="empty_file")
         bars.sort(key=lambda row: int(row["time"]))
-        _FILE_CACHE[symbol] = bars
+        _FILE_CACHE[sym] = bars
         return bars
 
 

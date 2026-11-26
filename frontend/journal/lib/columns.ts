@@ -1,6 +1,7 @@
 export const JOURNAL_COLUMNS = [
   { id: "role", label: "角色" },
   { id: "tradeStyle", label: "类型" },
+  { id: "trendAlignment", label: "顺/逆势" },
   { id: "tradeNumber", label: "编号" },
   { id: "quantity", label: "数量" },
   { id: "entryPrice", label: "入场价" },
@@ -19,8 +20,9 @@ export const JOURNAL_COLUMNS = [
   { id: "etd", label: "ETD" },
   { id: "bars", label: "K线数" },
   { id: "link", label: "关联" },
-  { id: "description", label: "描述" },
-  { id: "improvement", label: "改进" },
+  { id: "background", label: "市场背景" },
+  { id: "description", label: "入场依据" },
+  { id: "improvement", label: "复盘改进" },
 ] as const;
 
 export type JournalColumnId = (typeof JOURNAL_COLUMNS)[number]["id"];

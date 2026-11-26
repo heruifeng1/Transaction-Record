@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from providers import LocalUSProvider, MoomooUSProvider, ProviderError, ProviderManager
-from providers.local_us import commit_mes_bars_import, preview_mes_bars_import
+from providers.local_us import commit_bars_import, preview_bars_import
 from paper_trading import PaperTradingEngine, PaperTradingError
 from price_alerts import PriceAlertEngine, PriceAlertError
 from market_watch import BackgroundMarketListener
@@ -757,8 +757,10 @@ async def api_kline_import_preview(payload: dict = Body(...)):
     content = payload.get("content") if isinstance(payload, dict) else None
     if not isinstance(content, str) or not content.strip():
         return JSONResponse({"s": "error", "errmsg": "请提供有效的 K 线文本内容"}, status_code=400)
+    symbol = payload.get("symbol") if isinstance(payload, dict) else None
+    filename = payload.get("filename") if isinstance(payload, dict) else None
     try:
-        preview = await asyncio.to_thread(preview_mes_bars_import, content)
+        preview = await asyncio.to_thread(preview_bars_import, content, symbol=symbol, filename=filename)
         return JSONResponse({"s": "ok", **preview})
     except ProviderError as exc:
         return JSONResponse({"s": "error", "errmsg": str(exc)}, status_code=400)
@@ -772,8 +774,16 @@ async def api_kline_import_commit(payload: dict = Body(...)):
     decisions = payload.get("blockDecisions") if isinstance(payload, dict) else None
     if decisions is not None and not isinstance(decisions, dict):
         return JSONResponse({"s": "error", "errmsg": "blockDecisions 格式无效"}, status_code=400)
+    symbol = payload.get("symbol") if isinstance(payload, dict) else None
+    filename = payload.get("filename") if isinstance(payload, dict) else None
     try:
-        result = await asyncio.to_thread(commit_mes_bars_import, content, decisions)
+        result = await asyncio.to_thread(
+            commit_bars_import,
+            content,
+            block_decisions=decisions,
+            symbol=symbol,
+            filename=filename,
+        )
         return JSONResponse({"s": "ok", **result})
     except ProviderError as exc:
         return JSONResponse({"s": "error", "errmsg": str(exc)}, status_code=400)

@@ -325,8 +325,33 @@
     });
   }
 
+  function enableAutoScale(chart) {
+    try {
+      if (!chart || typeof chart.getPanes !== "function") return;
+      var panes = chart.getPanes() || [];
+      var mainPane = panes[0];
+      if (!mainPane) return;
+      var scales = [];
+      if (typeof mainPane.getMainSourcePriceScale === "function") {
+        var mainScale = mainPane.getMainSourcePriceScale();
+        if (mainScale) scales.push(mainScale);
+      }
+      if (!scales.length && typeof mainPane.getRightPriceScales === "function") {
+        scales = mainPane.getRightPriceScales() || [];
+      }
+      scales.forEach(function (ps) {
+        try {
+          if (ps && typeof ps.setAutoScale === "function" && (!ps.isAutoScale || !ps.isAutoScale())) {
+            ps.setAutoScale(true);
+          }
+        } catch (ePs) { /* ignore */ }
+      });
+    } catch (eAuto) { /* ignore */ }
+  }
+
   function setRangeProgrammatic(chart, fromSec, toSec) {
     if (!chart || typeof chart.setVisibleRange !== "function") return;
+    enableAutoScale(chart);
     isProgrammaticFocus = true;
     programmaticFocusUntil = Date.now() + 450;
     try {
@@ -495,6 +520,7 @@
       focused: false,
       userInteracted: false,
       focusAttempts: 0,
+      switchWait: 0,
       outOfRange: false
     };
     if (pendingTimer) {
@@ -504,6 +530,9 @@
     hideNotice();
     hookUserInteractions(chart);
 
+    var firstTrade = showing.trades[0];
+    var tradeRoot = firstTrade ? symbolRoot(firstTrade.symbol) : "";
+
     function finishFocus() {
       if (showing) showing.focused = true;
     }
@@ -512,6 +541,15 @@
       if (!showing || showing.seq !== seq || showing.chart !== chart) return;
       if (showing.outOfRange) return;
       hookUserInteractions(chart);
+      if (tradeRoot && showing.switchWait < 12) {
+        var activeSym = "";
+        try { activeSym = String(chart.symbol() || ""); } catch (eSym) { /* ignore */ }
+        if (symbolRoot(activeSym) !== tradeRoot) {
+          showing.switchWait += 1;
+          pendingTimer = setTimeout(tick, 300);
+          return;
+        }
+      }
       var first = firstEntryTime(showing.trades);
       var ready = first == null || scaleCovers(chart, first);
       // 仅在首次定位尚未命中且用户未手动拖动时自动跳转；超过上限后彻底放权给用户。
@@ -527,6 +565,22 @@
         if (!showing || showing.seq !== seq || showing.chart !== chart || showing.outOfRange) return;
         if (!anchored(chart, showing.trades)) render(chart, showing.trades);
       }, 500);
+    }
+
+    if (chart.onSymbolChanged && !chart.__tradeMarksSymbolHook) {
+      chart.__tradeMarksSymbolHook = true;
+      try {
+        chart.onSymbolChanged().subscribe(null, function () {
+          if (!showing || showing.chart !== chart || !showing.trades.length || showing.outOfRange) return;
+          showing.focused = false;
+          showing.focusAttempts = 0;
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingTimer = 0;
+          }
+          tick();
+        });
+      } catch (e) { /* ignore */ }
     }
 
     if (chart.onDataLoaded && !chart.__tradeMarksDataHook) {
@@ -562,8 +616,6 @@
     }
 
     var first = firstEntryTime(showing.trades);
-    var firstTrade = showing.trades[0];
-    var tradeRoot = firstTrade ? symbolRoot(firstTrade.symbol) : "";
     var targetSymbol = tradeRoot ? ("LOCAL:" + tradeRoot) : "";
 
     if (!targetSymbol || first == null) {

@@ -3,8 +3,31 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { classifyTradeStyle } from "../lib/classifyTradeStyle";
-import { commitOrderImport, getVisibleColumns, importOrders, listOrders, openDatabase, setVisibleColumns, updateNotes, updateOrder } from "../lib/db";
-import { groupOrdersIntoSessions } from "../lib/groupSessions";
+import {
+  commitOrderImport,
+  createDictGroup,
+  createDictItem,
+  deleteDictGroup,
+  deleteDictItem,
+  getVisibleColumns,
+  importOrders,
+  listDictGroups,
+  listOrders,
+  openDatabase,
+  setVisibleColumns,
+  updateDictGroup,
+  updateDictItem,
+  updateNotes,
+  updateOrder,
+} from "../lib/db";
+import {
+  applySlashSelection,
+  detectSlashCommand,
+  mergeCustomFieldValue,
+  removeCustomFieldValue,
+  toggleCustomFieldValue,
+} from "../lib/slashDict";
+import { groupOrdersIntoSessions, summarizeWinRate } from "../lib/groupSessions";
 import { planOrderImport } from "../lib/importDiff";
 import { linkPositions } from "../lib/linkPositions";
 import { parseMoney, parseNinjaGrid } from "../lib/parseNinja";
@@ -43,10 +66,14 @@ function draft(
     mfe: 0,
     etd: 0,
     bars: 0,
+    background: "",
     description: "",
     improvement: "",
     role: "open",
     tradeStyle: "scalp",
+    trendAlignment: null,
+    reviewed: false,
+    customFields: {},
     positionId: "",
     linkedOrderId: null,
     ...partial,
@@ -406,5 +433,432 @@ describe("groupOrdersIntoSessions", () => {
 
     expect(sessions[2].orderCount).toBe(21);
     expect(sessions[2].positionCount).toBe(12);
+  });
+
+  it("treats |profit| < $5 as breakeven in win-rate summaries while keeping full netProfit", () => {
+    const sampleTrades = [
+      draft({ tradeNumber: "1", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:00:00", exitTime: "2026-11-26T20:01:00", profit: 4.99 }),
+      draft({ tradeNumber: "2", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:02:00", exitTime: "2026-11-26T20:03:00", profit: -4.99 }),
+      draft({ tradeNumber: "3", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:04:00", exitTime: "2026-11-26T20:05:00", profit: -1.88 }),
+      draft({ tradeNumber: "4", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:06:00", exitTime: "2026-11-26T20:07:00", profit: 0 }),
+      draft({ tradeNumber: "5", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:08:00", exitTime: "2026-11-26T20:09:00", profit: 2.5 }),
+      draft({ tradeNumber: "6", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:10:00", exitTime: "2026-11-26T20:11:00", profit: 5 }),
+      draft({ tradeNumber: "7", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:12:00", exitTime: "2026-11-26T20:13:00", profit: -5 }),
+      draft({ tradeNumber: "8", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:14:00", exitTime: "2026-11-26T20:15:00", profit: 25 }),
+      draft({ tradeNumber: "9", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T20:16:00", exitTime: "2026-11-26T20:17:00", profit: null }),
+    ];
+
+    const summary = summarizeWinRate(sampleTrades);
+    expect(summary).toEqual({ winCount: 2, lossCount: 1, breakevenCount: 5, winRate: 67 });
+
+    const [session] = groupOrdersIntoSessions(sampleTrades);
+    expect(session.winCount).toBe(2);
+    expect(session.lossCount).toBe(1);
+    expect(session.breakevenCount).toBe(5);
+    expect(session.winRate).toBe(67);
+    expect(session.netProfit).toBe(25.62);
+
+    const allFlat = summarizeWinRate([{ profit: 2 }, { profit: -3.5 }, { profit: 0 }]);
+    expect(allFlat).toEqual({ winCount: 0, lossCount: 0, breakevenCount: 3, winRate: null });
+  });
+});
+
+describe("review archive persistence and migration", () => {
+  it("persists reviewed state across updates, re-imports, and reopening", () => {
+    const db = openDatabase(":memory:");
+    const [first, second] = buildOrders(fs.readFileSync(SAMPLE));
+    expect(first.reviewed).toBe(false);
+    commitOrderImport(db, [first, second]);
+
+    const confirmed = updateOrder(db, first.id, { reviewed: true, description: "进场果断" });
+    expect(confirmed?.reviewed).toBe(true);
+    expect(confirmed?.description).toBe("进场果断");
+
+    importOrders(db, [{ ...first, reviewed: false }, second]);
+    const modifiedBatch = [{ ...first, reviewed: false, profit: (first.profit ?? 0) + 1 }, second];
+    const preview = planOrderImport(listOrders(db), modifiedBatch);
+    commitOrderImport(db, modifiedBatch, {
+      blockDecisions: { [preview.blocks[0].blockId]: { importNew: true, conflictAction: "overwrite_all" } },
+    });
+
+    const afterImport = listOrders(db).find((order) => order.id === first.id)!;
+    expect(afterImport.reviewed).toBe(true);
+    expect(afterImport.description).toBe("进场果断");
+
+    const reopened = updateOrder(db, first.id, { reviewed: false });
+    expect(reopened?.reviewed).toBe(false);
+  });
+
+  it("migrates legacy orders tables without reviewed column", () => {
+    const tmpDir = fs.mkdtempSync("/tmp/journal-reviewed-");
+    const dbPath = path.join(tmpDir, "legacy.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE orders (
+        id TEXT PRIMARY KEY,
+        trade_number TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        account TEXT NOT NULL,
+        strategy TEXT NOT NULL DEFAULT '',
+        side TEXT NOT NULL,
+        quantity REAL,
+        entry_price REAL,
+        exit_price REAL,
+        entry_time TEXT NOT NULL,
+        exit_time TEXT NOT NULL,
+        entry_name TEXT NOT NULL DEFAULT '',
+        exit_name TEXT NOT NULL DEFAULT '',
+        profit REAL,
+        cumulative_net REAL,
+        commission REAL,
+        clearing_fee REAL,
+        exchange_fee REAL,
+        ip_fee REAL,
+        nfa_fee REAL,
+        mae REAL,
+        mfe REAL,
+        etd REAL,
+        bars REAL,
+        description TEXT NOT NULL DEFAULT '',
+        improvement TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL,
+        trade_style TEXT NOT NULL DEFAULT 'scalp',
+        position_id TEXT NOT NULL,
+        linked_order_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO orders (
+        id, trade_number, symbol, account, side, entry_price, exit_price,
+        entry_time, exit_time, profit, role, trade_style, position_id, updated_at
+      ) VALUES (
+        'A::1::MES 12-26', '1', 'MES 12-26', 'A', 'long', 7200, 7205,
+        '2026-11-24T21:00:00', '2026-11-24T21:10:00', 25, 'open', 'scalp', 'pos:1', '2026-11-24T21:10:00Z'
+      );
+    `);
+    legacy.close();
+
+    const migrated = openDatabase(dbPath);
+    const stored = listOrders(migrated);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].reviewed).toBe(false);
+    expect(stored[0].background).toBe("");
+    migrated.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("persists background field across updates and re-imports, and inserts background column before description on migration", () => {
+    const tmpDir = fs.mkdtempSync("/tmp/journal-bg-");
+    const dbPath = path.join(tmpDir, "legacy-bg.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE orders (
+        id TEXT PRIMARY KEY,
+        trade_number TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        account TEXT NOT NULL,
+        strategy TEXT NOT NULL DEFAULT '',
+        side TEXT NOT NULL,
+        quantity REAL,
+        entry_price REAL,
+        exit_price REAL,
+        entry_time TEXT NOT NULL,
+        exit_time TEXT NOT NULL,
+        entry_name TEXT NOT NULL DEFAULT '',
+        exit_name TEXT NOT NULL DEFAULT '',
+        profit REAL,
+        cumulative_net REAL,
+        commission REAL,
+        clearing_fee REAL,
+        exchange_fee REAL,
+        ip_fee REAL,
+        nfa_fee REAL,
+        mae REAL,
+        mfe REAL,
+        etd REAL,
+        bars REAL,
+        description TEXT NOT NULL DEFAULT '',
+        improvement TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL,
+        trade_style TEXT NOT NULL DEFAULT 'scalp',
+        reviewed INTEGER NOT NULL DEFAULT 0,
+        position_id TEXT NOT NULL,
+        linked_order_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO settings (key, value) VALUES ('visible_columns', '["role","profit","description","improvement"]');
+      INSERT INTO orders (
+        id, trade_number, symbol, account, side, entry_price, exit_price,
+        entry_time, exit_time, profit, role, trade_style, reviewed, position_id, updated_at
+      ) VALUES (
+        'A::1::MES 12-26', '1', 'MES 12-26', 'A', 'long', 7200, 7205,
+        '2026-11-24T21:00:00', '2026-11-24T21:10:00', 25, 'open', 'scalp', 0, 'pos:1', '2026-11-24T21:10:00Z'
+      );
+    `);
+    legacy.close();
+
+    const db = openDatabase(dbPath);
+    expect(getVisibleColumns(db)).toEqual(["role", "trendAlignment", "profit", "background", "description", "improvement"]);
+    const updated = updateOrder(db, "A::1::MES 12-26", { background: "早盘顺势多头通道" });
+    expect(updated?.background).toBe("早盘顺势多头通道");
+
+    importOrders(db, [{ ...updated!, background: "应丢弃" }]);
+    const afterImport = listOrders(db)[0];
+    expect(afterImport.background).toBe("早盘顺势多头通道");
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("dictionary groups, slash commands, and customFields storage", () => {
+  it("seeds Price Action dictionaries (market_phase, entry_setup, failure_reason) and supports group & item CRUD", () => {
+    const db = openDatabase(":memory:");
+    const seeded = listDictGroups(db);
+    expect(seeded.map((g) => g.id)).toEqual(["market_phase", "entry_setup", "failure_reason"]);
+    expect(seeded[0].trigger).toBe("阶段");
+    expect(seeded[0].multiSelect).toBe(true);
+    expect(seeded[1].trigger).toBe("形态");
+    expect(seeded[2].trigger).toBe("失败原因");
+    expect(seeded[2].items.some((it) => it.label === "死于扛单 / 未带止损")).toBe(true);
+
+    const createdGroup = createDictGroup(db, { name: "持仓心态", trigger: "/心态", multiSelect: false });
+    expect(createdGroup.trigger).toBe("心态");
+    expect(createdGroup.multiSelect).toBe(false);
+
+    const addedItem = createDictItem(db, createdGroup.id, "耐心持仓等待目标位")!;
+    expect(addedItem.label).toBe("耐心持仓等待目标位");
+    const renamedItem = updateDictItem(db, addedItem.id, { label: "分批止盈留底仓" })!;
+    expect(renamedItem.label).toBe("分批止盈留底仓");
+
+    const renamedGroup = updateDictGroup(db, createdGroup.id, { trigger: "执行", showAsColumn: false })!;
+    expect(renamedGroup.trigger).toBe("执行");
+    expect(renamedGroup.showAsColumn).toBe(false);
+
+    expect(deleteDictItem(db, addedItem.id)).toBe(true);
+    expect(deleteDictGroup(db, createdGroup.id)).toBe(true);
+    expect(listDictGroups(db)).toHaveLength(3);
+  });
+
+  it("idempotently upgrades v1 failure_reason dictionaries without duplicating or overwriting user deletions", () => {
+    const tmpDir = fs.mkdtempSync("/tmp/journal-dict-v2-");
+    const dbPath = path.join(tmpDir, "v1-dict.db");
+    const v1 = new DatabaseSync(dbPath);
+    v1.exec(`
+      CREATE TABLE orders (
+        id TEXT PRIMARY KEY, trade_number TEXT NOT NULL, symbol TEXT NOT NULL, account TEXT NOT NULL,
+        strategy TEXT NOT NULL DEFAULT '', side TEXT NOT NULL, quantity REAL, entry_price REAL, exit_price REAL,
+        entry_time TEXT NOT NULL, exit_time TEXT NOT NULL, entry_name TEXT NOT NULL DEFAULT '', exit_name TEXT NOT NULL DEFAULT '',
+        profit REAL, cumulative_net REAL, commission REAL, clearing_fee REAL, exchange_fee REAL, ip_fee REAL, nfa_fee REAL,
+        mae REAL, mfe REAL, etd REAL, bars REAL, background TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '', improvement TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL, trade_style TEXT NOT NULL DEFAULT 'scalp', reviewed INTEGER NOT NULL DEFAULT 0,
+        custom_fields TEXT NOT NULL DEFAULT '{}', position_id TEXT NOT NULL, linked_order_id TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE dict_groups (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, trigger TEXT NOT NULL UNIQUE,
+        multi_select INTEGER NOT NULL DEFAULT 1, show_as_column INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE dict_items (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL, label TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+      );
+      INSERT INTO settings (key, value) VALUES ('dict_seeded_v1', '1');
+      INSERT INTO dict_groups VALUES ('failure_reason', '失败原因', '失败原因', 1, 1, 0, '2026-11-26T00:00:00Z');
+      INSERT INTO dict_items VALUES ('u1', 'failure_reason', '逆势交易', 0, '2026-11-26T00:00:00Z');
+      INSERT INTO dict_items VALUES ('u2', 'failure_reason', '自定义错误词条', 1, '2026-11-26T00:00:00Z');
+    `);
+    v1.close();
+
+    const upgraded = openDatabase(dbPath);
+    const groups = listDictGroups(upgraded);
+    expect(groups.map((g) => g.id)).toEqual(["market_phase", "entry_setup", "failure_reason"]);
+    const failureLabels = groups[2].items.map((it) => it.label);
+    expect(failureLabels.filter((l) => l === "逆势交易")).toHaveLength(1);
+    expect(failureLabels).toContain("自定义错误词条");
+    expect(failureLabels).toContain("死于扛单 / 未带止损");
+
+    // User deletes market_phase; reopening must keep it deleted
+    expect(deleteDictGroup(upgraded, "market_phase")).toBe(true);
+    upgraded.close();
+
+    const reopened = openDatabase(dbPath);
+    expect(listDictGroups(reopened).map((g) => g.id)).toEqual(["entry_setup", "failure_reason"]);
+    reopened.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("persists customFields separately and preserves them across re-imports and legacy migrations", () => {
+    const tmpDir = fs.mkdtempSync("/tmp/journal-custom-");
+    const dbPath = path.join(tmpDir, "legacy-custom.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE orders (
+        id TEXT PRIMARY KEY,
+        trade_number TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        account TEXT NOT NULL,
+        strategy TEXT NOT NULL DEFAULT '',
+        side TEXT NOT NULL,
+        quantity REAL,
+        entry_price REAL,
+        exit_price REAL,
+        entry_time TEXT NOT NULL,
+        exit_time TEXT NOT NULL,
+        entry_name TEXT NOT NULL DEFAULT '',
+        exit_name TEXT NOT NULL DEFAULT '',
+        profit REAL,
+        cumulative_net REAL,
+        commission REAL,
+        clearing_fee REAL,
+        exchange_fee REAL,
+        ip_fee REAL,
+        nfa_fee REAL,
+        mae REAL,
+        mfe REAL,
+        etd REAL,
+        bars REAL,
+        background TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        improvement TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL,
+        trade_style TEXT NOT NULL DEFAULT 'scalp',
+        reviewed INTEGER NOT NULL DEFAULT 0,
+        position_id TEXT NOT NULL,
+        linked_order_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO orders (
+        id, trade_number, symbol, account, side, entry_price, exit_price,
+        entry_time, exit_time, profit, role, trade_style, reviewed, position_id, updated_at
+      ) VALUES (
+        'A::1::MES 12-26', '1', 'MES 12-26', 'A', 'long', 7200, 7205,
+        '2026-11-24T21:00:00', '2026-11-24T21:10:00', -25, 'open', 'scalp', 0, 'pos:1', '2026-11-24T21:10:00Z'
+      );
+    `);
+    legacy.close();
+
+    const db = openDatabase(dbPath);
+    expect(listOrders(db)[0].customFields).toEqual({});
+
+    const updated = updateOrder(db, "A::1::MES 12-26", {
+      description: "逆势交易",
+      customFields: { failure_reason: ["逆势交易", "止损设置不当"] },
+    });
+    expect(updated?.customFields).toEqual({ failure_reason: ["逆势交易", "止损设置不当"] });
+
+    importOrders(db, [{ ...updated!, customFields: {} }]);
+    expect(listOrders(db)[0].customFields).toEqual({ failure_reason: ["逆势交易", "止损设置不当"] });
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("detects slash commands and merges/removes structured custom fields accurately", () => {
+    const groups = [
+      {
+        id: "failure_reason",
+        name: "失败原因",
+        trigger: "失败原因",
+        multiSelect: true,
+        showAsColumn: true,
+        sortOrder: 0,
+        items: [
+          { id: "1", groupId: "failure_reason", label: "逆势交易", sortOrder: 0 },
+          { id: "2", groupId: "failure_reason", label: "追高/追空", sortOrder: 1 },
+        ],
+      },
+      {
+        id: "setup_type",
+        name: "入场形态",
+        trigger: "形态",
+        multiSelect: false,
+        showAsColumn: true,
+        sortOrder: 1,
+        items: [
+          { id: "3", groupId: "setup_type", label: "高2", sortOrder: 0 },
+          { id: "4", groupId: "setup_type", label: "双底", sortOrder: 1 },
+        ],
+      },
+    ];
+
+    const rootMatch = detectSlashCommand("当时心态急 /", "当时心态急 /".length, groups)!;
+    expect(rootMatch.mode).toBe("groups");
+    expect(rootMatch.groups).toHaveLength(2);
+
+    const exactGroupMatch = detectSlashCommand("入场问题 /失败原因", "入场问题 /失败原因".length, groups)!;
+    expect(exactGroupMatch.mode).toBe("items");
+    expect(exactGroupMatch.activeGroup?.id).toBe("failure_reason");
+    expect(exactGroupMatch.items).toHaveLength(2);
+
+    const filteredItemsMatch = detectSlashCommand("／失败原因 逆势", "／失败原因 逆势".length, groups)!;
+    expect(filteredItemsMatch.mode).toBe("items");
+    expect(filteredItemsMatch.items.map((i) => i.label)).toEqual(["逆势交易"]);
+
+    expect(detectSlashCommand("参考 http://example.com/path", "参考 http://example.com/path".length, groups)).toBeNull();
+
+    const applied = applySlashSelection("入场问题 /失败原因 逆势 后果不好", 5, 13, "逆势交易");
+    expect(applied.nextText).toBe("入场问题 逆势交易 后果不好");
+
+    let custom = mergeCustomFieldValue({}, groups[0], "逆势交易");
+    custom = mergeCustomFieldValue(custom, groups[0], "追高/追空");
+    custom = mergeCustomFieldValue(custom, groups[0], "逆势交易");
+    expect(custom.failure_reason).toEqual(["逆势交易", "追高/追空"]);
+
+    custom = mergeCustomFieldValue(custom, groups[1], "高2");
+    custom = mergeCustomFieldValue(custom, groups[1], "双底");
+    expect(custom.setup_type).toEqual(["双底"]);
+
+    custom = removeCustomFieldValue(custom, "setup_type", "双底");
+    expect(custom.setup_type).toBeUndefined();
+
+    const toggled1 = toggleCustomFieldValue({}, groups[0], "逆势交易");
+    expect(toggled1.added).toBe(true);
+    const toggled2 = toggleCustomFieldValue(toggled1.next, groups[0], "追高/追空");
+    expect(toggled2.added).toBe(true);
+    expect(toggled2.next.failure_reason).toEqual(["逆势交易", "追高/追空"]);
+    const toggled3 = toggleCustomFieldValue(toggled2.next, groups[0], "逆势交易");
+    expect(toggled3.added).toBe(false);
+    expect(toggled3.next.failure_reason).toEqual(["追高/追空"]);
+  });
+
+  it("persists trendAlignment across re-imports and inserts trendAlignment column after tradeStyle on migration", () => {
+    const tmpDir = fs.mkdtempSync("/tmp/journal-trend-");
+    const dbPath = path.join(tmpDir, "legacy-trend.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE orders (
+        id TEXT PRIMARY KEY, trade_number TEXT NOT NULL, symbol TEXT NOT NULL, account TEXT NOT NULL,
+        strategy TEXT NOT NULL DEFAULT '', side TEXT NOT NULL, quantity REAL, entry_price REAL, exit_price REAL,
+        entry_time TEXT NOT NULL, exit_time TEXT NOT NULL, entry_name TEXT NOT NULL DEFAULT '', exit_name TEXT NOT NULL DEFAULT '',
+        profit REAL, cumulative_net REAL, commission REAL, clearing_fee REAL, exchange_fee REAL, ip_fee REAL, nfa_fee REAL,
+        mae REAL, mfe REAL, etd REAL, bars REAL, background TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '', improvement TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL, trade_style TEXT NOT NULL DEFAULT 'scalp', reviewed INTEGER NOT NULL DEFAULT 0,
+        custom_fields TEXT NOT NULL DEFAULT '{}', position_id TEXT NOT NULL, linked_order_id TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO settings (key, value) VALUES ('visible_columns', '["role","tradeStyle","profit","description"]');
+      INSERT INTO orders (
+        id, trade_number, symbol, account, side, entry_price, exit_price,
+        entry_time, exit_time, profit, role, trade_style, reviewed, position_id, updated_at
+      ) VALUES (
+        'A::1::MES 12-26', '1', 'MES 12-26', 'A', 'long', 7200, 7205,
+        '2026-11-24T21:00:00', '2026-11-24T21:10:00', 25, 'open', 'scalp', 0, 'pos:1', '2026-11-24T21:10:00Z'
+      );
+    `);
+    legacy.close();
+
+    const db = openDatabase(dbPath);
+    expect(getVisibleColumns(db)).toEqual(["role", "tradeStyle", "trendAlignment", "profit", "description"]);
+    expect(listOrders(db)[0].trendAlignment).toBeNull();
+
+    const updated = updateOrder(db, "A::1::MES 12-26", { trendAlignment: "with_trend" });
+    expect(updated?.trendAlignment).toBe("with_trend");
+
+    importOrders(db, [{ ...updated!, trendAlignment: null }]);
+    expect(listOrders(db)[0].trendAlignment).toBe("with_trend");
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

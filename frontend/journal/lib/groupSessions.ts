@@ -27,6 +27,7 @@ export interface TradingSession {
   positionCount: number;
   winCount: number;
   lossCount: number;
+  breakevenCount: number;
   winRate: number | null;
   scalpCount: number;
   swingCount: number;
@@ -40,6 +41,44 @@ function parseEpochMs(value: string): number {
   const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value);
   const ms = Date.parse(hasZone ? value : `${value}Z`);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+export const BREAKEVEN_PROFIT_THRESHOLD = 5;
+
+export interface WinRateSummary {
+  winCount: number;
+  lossCount: number;
+  breakevenCount: number;
+  winRate: number | null;
+}
+
+/**
+ * 统计胜率：|profit| < breakevenThreshold 视作打平，不计入胜负样本。
+ */
+export function summarizeWinRate(
+  orders: Pick<Order, "profit">[],
+  breakevenThreshold = BREAKEVEN_PROFIT_THRESHOLD,
+): WinRateSummary {
+  let winCount = 0;
+  let lossCount = 0;
+  let breakevenCount = 0;
+  for (const order of orders) {
+    if (order.profit == null) continue;
+    if (Math.abs(order.profit) < breakevenThreshold) {
+      breakevenCount += 1;
+    } else if (order.profit > 0) {
+      winCount += 1;
+    } else {
+      lossCount += 1;
+    }
+  }
+  const decided = winCount + lossCount;
+  return {
+    winCount,
+    lossCount,
+    breakevenCount,
+    winRate: decided > 0 ? Math.round((winCount / decided) * 100) : null,
+  };
 }
 
 export function rootSymbol(symbol: string): string {
@@ -129,8 +168,6 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
 
   const sessions: TradingSession[] = buckets.map((bucket) => {
     const posStats = new Map<string, { count: number; profit: number }>();
-    let winCount = 0;
-    let lossCount = 0;
     let scalpCount = 0;
     let swingCount = 0;
     let netProfit = 0;
@@ -138,10 +175,6 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
     for (const order of bucket.orders) {
       const p = order.profit ?? 0;
       netProfit += p;
-      if (order.profit != null && order.profit !== 0) {
-        if (order.profit > 0) winCount += 1;
-        else lossCount += 1;
-      }
       if (order.tradeStyle === "swing") swingCount += 1;
       else scalpCount += 1;
 
@@ -153,6 +186,7 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
         posStats.set(order.positionId, { count: 1, profit: p });
       }
     }
+    const winStats = summarizeWinRate(bucket.orders);
 
     const seenPos = new Map<string, number>();
     let prevPositionId = "";
@@ -184,7 +218,6 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
     const period = sessionPeriod(bucket.startTime);
     const weekday = weekdayLabel(startDate);
     const positionCount = posStats.size;
-    const decided = winCount + lossCount;
 
     let densityTag: TradingSession["densityTag"] = null;
     if (positionCount <= 2 && durationMinutes <= 30) densityTag = "零散";
@@ -206,9 +239,10 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
       accounts: [...new Set(bucket.orders.map((order) => order.account || "未填账户"))],
       orderCount: bucket.orders.length,
       positionCount,
-      winCount,
-      lossCount,
-      winRate: decided > 0 ? Math.round((winCount / decided) * 100) : null,
+      winCount: winStats.winCount,
+      lossCount: winStats.lossCount,
+      breakevenCount: winStats.breakevenCount,
+      winRate: winStats.winRate,
       scalpCount,
       swingCount,
       netProfit: Math.round(netProfit * 100) / 100,

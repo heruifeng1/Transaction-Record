@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,9 +10,68 @@ import {
   resolveItemAction,
   type OrderImportDecisions,
 } from "./importDiff";
-import type { Order, OrderRole, Side, TradeStyle } from "./types";
+import { normalizeTrigger } from "./slashDict";
+import type { DictGroup, DictItem, Order, OrderRole, Side, TradeStyle, TrendAlignment } from "./types";
 
 const VISIBLE_COLUMNS_KEY = "visible_columns";
+const DICT_SEEDED_KEY = "dict_seeded_v1";
+const DICT_PA_SEEDED_V2_KEY = "dict_pa_seeded_v2";
+const DICT_PHASE_MULTI_V3_KEY = "dict_phase_multi_v3";
+
+const PRICE_ACTION_DICT_SEEDS = [
+  {
+    id: "market_phase",
+    name: "市场阶段",
+    trigger: "阶段",
+    multiSelect: true,
+    showAsColumn: true,
+    sortOrder: 0,
+    items: [
+      "强多头趋势",
+      "强空头趋势",
+      "趋势末端 / 抛售(买入)高潮",
+      "交易区间",
+      "反转初期 / 宽通道",
+    ],
+  },
+  {
+    id: "entry_setup",
+    name: "入场形态",
+    trigger: "形态",
+    multiSelect: true,
+    showAsColumn: true,
+    sortOrder: 1,
+    items: [
+      "首次触碰EMA",
+      "高2 / 低2（第二入场点）",
+      "突破回踩",
+      "双顶 / 双底",
+      "楔形顶 / 楔形底",
+      "强信号K突破",
+    ],
+  },
+  {
+    id: "failure_reason",
+    name: "失败原因",
+    trigger: "失败原因",
+    multiSelect: true,
+    showAsColumn: true,
+    sortOrder: 2,
+    items: [
+      "死于扛单 / 未带止损",
+      "第一入场点过早（未等二次入场）",
+      "趋势末端追单",
+      "忽视大周期目标位（MM）",
+      "忽视强反向K线",
+      "逆势交易",
+      "追高/追空",
+      "过早入场（未等信号K收线）",
+      "未按计划拿住 / 提前平仓",
+      "情绪化 / 报复性做单",
+      "区间中部开仓",
+    ],
+  },
+] as const;
 
 const COLUMNS = [
   "id",
@@ -38,10 +98,14 @@ const COLUMNS = [
   "mfe",
   "etd",
   "bars",
+  "background",
   "description",
   "improvement",
   "role",
   "trade_style",
+  "trend_alignment",
+  "reviewed",
+  "custom_fields",
   "position_id",
   "linked_order_id",
   "updated_at",
@@ -64,6 +128,7 @@ export function defaultDbPath(): string {
 export function openDatabase(filename = defaultDbPath()): DatabaseSync {
   if (filename !== ":memory:") fs.mkdirSync(path.dirname(filename), { recursive: true });
   const db = new DatabaseSync(filename);
+  db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS orders (
       id TEXT PRIMARY KEY,
@@ -90,10 +155,14 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       mfe REAL,
       etd REAL,
       bars REAL,
+      background TEXT NOT NULL DEFAULT '',
       description TEXT NOT NULL DEFAULT '',
       improvement TEXT NOT NULL DEFAULT '',
       role TEXT NOT NULL,
       trade_style TEXT NOT NULL DEFAULT 'scalp',
+      trend_alignment TEXT,
+      reviewed INTEGER NOT NULL DEFAULT 0,
+      custom_fields TEXT NOT NULL DEFAULT '{}',
       position_id TEXT NOT NULL,
       linked_order_id TEXT,
       updated_at TEXT NOT NULL
@@ -104,6 +173,25 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS dict_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      trigger TEXT NOT NULL UNIQUE,
+      multi_select INTEGER NOT NULL DEFAULT 1,
+      show_as_column INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS dict_items (
+      id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES dict_groups(id) ON DELETE CASCADE
+    );
   `);
   const tableColumns = db.prepare("PRAGMA table_info(orders)").all() as { name: string }[];
   if (!tableColumns.some((column) => column.name === "trade_style")) {
@@ -128,6 +216,102 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       setVisibleColumns(db, nextColumns);
     }
   }
+  if (!tableColumns.some((column) => column.name === "reviewed")) {
+    db.exec("ALTER TABLE orders ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!tableColumns.some((column) => column.name === "background")) {
+    db.exec("ALTER TABLE orders ADD COLUMN background TEXT NOT NULL DEFAULT ''");
+    const savedColumns = getVisibleColumns(db);
+    if (savedColumns && savedColumns.includes("description") && !savedColumns.includes("background")) {
+      const descIndex = savedColumns.indexOf("description");
+      const nextColumns = [...savedColumns];
+      nextColumns.splice(descIndex >= 0 ? descIndex : nextColumns.length, 0, "background");
+      setVisibleColumns(db, nextColumns);
+    }
+  }
+  if (!tableColumns.some((column) => column.name === "custom_fields")) {
+    db.exec("ALTER TABLE orders ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!tableColumns.some((column) => column.name === "trend_alignment")) {
+    db.exec("ALTER TABLE orders ADD COLUMN trend_alignment TEXT");
+    const savedColumns = getVisibleColumns(db);
+    if (savedColumns && savedColumns.includes("description") && !savedColumns.includes("trendAlignment")) {
+      const styleIndex = savedColumns.indexOf("tradeStyle");
+      const nextColumns = [...savedColumns];
+      nextColumns.splice(styleIndex >= 0 ? styleIndex + 1 : 0, 0, "trendAlignment");
+      setVisibleColumns(db, nextColumns);
+    }
+  }
+  const paSeeded = db.prepare("SELECT value FROM settings WHERE key = ?").get(DICT_PA_SEEDED_V2_KEY) as
+    | { value: string }
+    | undefined;
+  if (!paSeeded) {
+    const now = new Date().toISOString();
+    const findGroupStmt = db.prepare("SELECT id, sort_order FROM dict_groups WHERE id = ? OR trigger = ? LIMIT 1");
+    const insertGroupStmt = db.prepare(
+      "INSERT INTO dict_groups (id, name, trigger, multi_select, show_as_column, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    const updateGroupOrderStmt = db.prepare("UPDATE dict_groups SET sort_order = ? WHERE id = ?");
+    const listGroupItemsStmt = db.prepare(
+      "SELECT label, sort_order FROM dict_items WHERE group_id = ?",
+    );
+    const insertItemStmt = db.prepare(
+      "INSERT INTO dict_items (id, group_id, label, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    const upsertSettingStmt = db.prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    );
+
+    db.exec("BEGIN");
+    try {
+      for (const seed of PRICE_ACTION_DICT_SEEDS) {
+        const existingGroup = findGroupStmt.get(seed.id, seed.trigger) as
+          | { id: string; sort_order: number }
+          | undefined;
+        let targetGroupId = existingGroup?.id ?? seed.id;
+        if (!existingGroup) {
+          insertGroupStmt.run(
+            seed.id,
+            seed.name,
+            seed.trigger,
+            seed.multiSelect ? 1 : 0,
+            seed.showAsColumn ? 1 : 0,
+            seed.sortOrder,
+            now,
+          );
+          targetGroupId = seed.id;
+        } else if (seed.id === "failure_reason" && Number(existingGroup.sort_order ?? 0) === 0) {
+          updateGroupOrderStmt.run(seed.sortOrder, existingGroup.id);
+        }
+
+        const existingItems = listGroupItemsStmt.all(targetGroupId) as { label: string; sort_order: number }[];
+        const existingLabels = new Set(existingItems.map((it) => it.label));
+        let nextSort = existingItems.reduce((max, it) => Math.max(max, Number(it.sort_order ?? -1)), -1) + 1;
+        for (const label of seed.items) {
+          if (existingLabels.has(label)) continue;
+          const itemId = `di_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          insertItemStmt.run(itemId, targetGroupId, label, nextSort, now);
+          existingLabels.add(label);
+          nextSort += 1;
+        }
+      }
+      upsertSettingStmt.run(DICT_SEEDED_KEY, "1");
+      upsertSettingStmt.run(DICT_PA_SEEDED_V2_KEY, "1");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  const phaseMultiV3 = db.prepare("SELECT value FROM settings WHERE key = ?").get(DICT_PHASE_MULTI_V3_KEY) as
+    | { value: string }
+    | undefined;
+  if (!phaseMultiV3) {
+    db.prepare("UPDATE dict_groups SET multi_select = 1 WHERE id = ?").run("market_phase");
+    db.prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run(DICT_PHASE_MULTI_V3_KEY, "1");
+  }
   return db;
 }
 
@@ -138,6 +322,23 @@ export function getDb(): DatabaseSync {
 
 function placeholders(count: number): string {
   return new Array(count).fill("?").join(", ");
+}
+
+function parseCustomFields(raw: unknown): Record<string, string[]> {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!Array.isArray(val)) continue;
+      const items = [...new Set(val.map((item) => String(item ?? "").trim()).filter(Boolean))];
+      if (items.length > 0) out[key] = items;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function rowToOrder(row: Record<string, unknown>): Order {
@@ -166,10 +367,17 @@ function rowToOrder(row: Record<string, unknown>): Order {
     mfe: numberOrNull(row.mfe),
     etd: numberOrNull(row.etd),
     bars: numberOrNull(row.bars),
+    background: String(row.background ?? ""),
     description: String(row.description ?? ""),
     improvement: String(row.improvement ?? ""),
     role: row.role as OrderRole,
     tradeStyle: row.trade_style === "swing" ? "swing" : "scalp",
+    trendAlignment:
+      row.trend_alignment === "with_trend" || row.trend_alignment === "counter_trend"
+        ? row.trend_alignment
+        : null,
+    reviewed: Boolean(Number(row.reviewed ?? 0)),
+    customFields: parseCustomFields(row.custom_fields),
     positionId: String(row.position_id),
     linkedOrderId: row.linked_order_id == null ? null : String(row.linked_order_id),
   };
@@ -194,7 +402,15 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
   );
   const now = new Date().toISOString();
   const updateSet = COLUMNS.filter(
-    (column) => column !== "id" && column !== "description" && column !== "improvement" && column !== "trade_style",
+    (column) =>
+      column !== "id" &&
+      column !== "background" &&
+      column !== "description" &&
+      column !== "improvement" &&
+      column !== "trade_style" &&
+      column !== "trend_alignment" &&
+      column !== "reviewed" &&
+      column !== "custom_fields",
   )
     .map((column) => `${column} = excluded.${column}`)
     .join(", ");
@@ -235,10 +451,14 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
         order.mfe,
         order.etd,
         order.bars,
+        order.background,
         order.description,
         order.improvement,
         order.role,
         order.tradeStyle,
+        order.trendAlignment,
+        order.reviewed ? 1 : 0,
+        JSON.stringify(order.customFields ?? {}),
         order.positionId,
         order.linkedOrderId,
         now,
@@ -486,10 +706,14 @@ export function commitOrderImport(
         inc.mfe,
         inc.etd,
         inc.bars,
+        inc.background,
         inc.description,
         inc.improvement,
         role,
         inc.tradeStyle,
+        inc.trendAlignment,
+        inc.reviewed ? 1 : 0,
+        JSON.stringify(inc.customFields ?? {}),
         positionId,
         linkedOrderId,
         now,
@@ -533,15 +757,28 @@ export function setVisibleColumns(db: DatabaseSync, columns: unknown): JournalCo
   return normalized;
 }
 
+export function getOrderById(db: DatabaseSync, id: string): Order | null {
+  const row = db.prepare("SELECT * FROM orders WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  return row ? rowToOrder(row) : null;
+}
+
 export interface OrderPatch {
+  background?: string;
   description?: string;
   improvement?: string;
   tradeStyle?: TradeStyle;
+  trendAlignment?: TrendAlignment | null;
+  reviewed?: boolean;
+  customFields?: Record<string, string[]>;
 }
 
 export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Order | null {
   const sets: string[] = [];
-  const values: string[] = [];
+  const values: (string | number | null)[] = [];
+  if (patch.background !== undefined) {
+    sets.push("background = ?");
+    values.push(patch.background);
+  }
   if (patch.description !== undefined) {
     sets.push("description = ?");
     values.push(patch.description);
@@ -553,6 +790,18 @@ export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Or
   if (patch.tradeStyle !== undefined) {
     sets.push("trade_style = ?");
     values.push(patch.tradeStyle);
+  }
+  if (patch.trendAlignment !== undefined) {
+    sets.push("trend_alignment = ?");
+    values.push(patch.trendAlignment);
+  }
+  if (patch.reviewed !== undefined) {
+    sets.push("reviewed = ?");
+    values.push(patch.reviewed ? 1 : 0);
+  }
+  if (patch.customFields !== undefined) {
+    sets.push("custom_fields = ?");
+    values.push(JSON.stringify(patch.customFields));
   }
   if (sets.length === 0) return null;
   sets.push("updated_at = ?");
@@ -567,4 +816,174 @@ export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Or
 
 export function updateNotes(db: DatabaseSync, id: string, description: string, improvement: string): Order | null {
   return updateOrder(db, id, { description, improvement });
+}
+
+export function listDictGroups(db = getDb()): DictGroup[] {
+  const groupRows = db.prepare(
+    "SELECT id, name, trigger, multi_select, show_as_column, sort_order FROM dict_groups ORDER BY sort_order, rowid",
+  ).all() as Record<string, unknown>[];
+  const itemRows = db.prepare(
+    "SELECT id, group_id, label, sort_order FROM dict_items ORDER BY sort_order, rowid",
+  ).all() as Record<string, unknown>[];
+  const byGroup = new Map<string, DictItem[]>();
+  for (const row of itemRows) {
+    const groupId = String(row.group_id);
+    const list = byGroup.get(groupId) ?? [];
+    list.push({
+      id: String(row.id),
+      groupId,
+      label: String(row.label),
+      sortOrder: Number(row.sort_order ?? 0),
+    });
+    byGroup.set(groupId, list);
+  }
+  return groupRows.map((row) => {
+    const id = String(row.id);
+    return {
+      id,
+      name: String(row.name),
+      trigger: String(row.trigger),
+      multiSelect: Boolean(Number(row.multi_select ?? 1)),
+      showAsColumn: Boolean(Number(row.show_as_column ?? 1)),
+      sortOrder: Number(row.sort_order ?? 0),
+      items: byGroup.get(id) ?? [],
+    };
+  });
+}
+
+export function createDictGroup(
+  db: DatabaseSync,
+  input: { name: string; trigger?: string; multiSelect?: boolean; showAsColumn?: boolean },
+): DictGroup {
+  const name = input.name.trim();
+  const trigger = normalizeTrigger(input.trigger || name) || name;
+  const id = `dg_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const maxRow = db.prepare("SELECT COALESCE(MAX(sort_order), -1) AS m FROM dict_groups").get() as { m: number };
+  const sortOrder = Number(maxRow?.m ?? -1) + 1;
+  const now = new Date().toISOString();
+  db.prepare(
+    "INSERT INTO dict_groups (id, name, trigger, multi_select, show_as_column, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    id,
+    name,
+    trigger,
+    input.multiSelect === false ? 0 : 1,
+    input.showAsColumn === false ? 0 : 1,
+    sortOrder,
+    now,
+  );
+  return {
+    id,
+    name,
+    trigger,
+    multiSelect: input.multiSelect !== false,
+    showAsColumn: input.showAsColumn !== false,
+    sortOrder,
+    items: [],
+  };
+}
+
+export function updateDictGroup(
+  db: DatabaseSync,
+  id: string,
+  patch: {
+    name?: string;
+    trigger?: string;
+    multiSelect?: boolean;
+    showAsColumn?: boolean;
+    sortOrder?: number;
+  },
+): DictGroup | null {
+  const sets: string[] = [];
+  const values: (string | number)[] = [];
+  if (patch.name !== undefined) {
+    sets.push("name = ?");
+    values.push(patch.name.trim());
+  }
+  if (patch.trigger !== undefined) {
+    sets.push("trigger = ?");
+    values.push(normalizeTrigger(patch.trigger));
+  }
+  if (patch.multiSelect !== undefined) {
+    sets.push("multi_select = ?");
+    values.push(patch.multiSelect ? 1 : 0);
+  }
+  if (patch.showAsColumn !== undefined) {
+    sets.push("show_as_column = ?");
+    values.push(patch.showAsColumn ? 1 : 0);
+  }
+  if (patch.sortOrder !== undefined) {
+    sets.push("sort_order = ?");
+    values.push(patch.sortOrder);
+  }
+  if (sets.length === 0) return null;
+  sets.push("updated_at = ?");
+  values.push(new Date().toISOString());
+  values.push(id);
+
+  const result = db.prepare(`UPDATE dict_groups SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+  if (Number(result.changes) === 0) return null;
+  return listDictGroups(db).find((group) => group.id === id) ?? null;
+}
+
+export function deleteDictGroup(db: DatabaseSync, id: string): boolean {
+  db.prepare("DELETE FROM dict_items WHERE group_id = ?").run(id);
+  const result = db.prepare("DELETE FROM dict_groups WHERE id = ?").run(id);
+  return Number(result.changes) > 0;
+}
+
+export function createDictItem(db: DatabaseSync, groupId: string, label: string): DictItem | null {
+  const group = db.prepare("SELECT id FROM dict_groups WHERE id = ?").get(groupId) as { id: string } | undefined;
+  if (!group) return null;
+  const cleanLabel = label.trim();
+  if (!cleanLabel) return null;
+  const maxRow = db.prepare(
+    "SELECT COALESCE(MAX(sort_order), -1) AS m FROM dict_items WHERE group_id = ?",
+  ).get(groupId) as { m: number };
+  const sortOrder = Number(maxRow?.m ?? -1) + 1;
+  const id = `di_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    "INSERT INTO dict_items (id, group_id, label, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(id, groupId, cleanLabel, sortOrder, now);
+  return { id, groupId, label: cleanLabel, sortOrder };
+}
+
+export function updateDictItem(
+  db: DatabaseSync,
+  id: string,
+  patch: { label?: string; sortOrder?: number },
+): DictItem | null {
+  const sets: string[] = [];
+  const values: (string | number)[] = [];
+  if (patch.label !== undefined) {
+    sets.push("label = ?");
+    values.push(patch.label.trim());
+  }
+  if (patch.sortOrder !== undefined) {
+    sets.push("sort_order = ?");
+    values.push(patch.sortOrder);
+  }
+  if (sets.length === 0) return null;
+  sets.push("updated_at = ?");
+  values.push(new Date().toISOString());
+  values.push(id);
+
+  const result = db.prepare(`UPDATE dict_items SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+  if (Number(result.changes) === 0) return null;
+  const row = db.prepare("SELECT id, group_id, label, sort_order FROM dict_items WHERE id = ?").get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    groupId: String(row.group_id),
+    label: String(row.label),
+    sortOrder: Number(row.sort_order ?? 0),
+  };
+}
+
+export function deleteDictItem(db: DatabaseSync, id: string): boolean {
+  const result = db.prepare("DELETE FROM dict_items WHERE id = ?").run(id);
+  return Number(result.changes) > 0;
 }
