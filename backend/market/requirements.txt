@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+websockets
+websocket-client
+
+# Node.js runtime (system dependency, not pip) is required for server-side Pine compilation.
+
+# moomoo US market data (OpenD bridge)
+moomoo-api>=10.4.6408

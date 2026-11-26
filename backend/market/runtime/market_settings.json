@@ -1,0 +1,10 @@
+{
+  "symbol": "LOCAL:MES",
+  "interval": "5",
+  "extended": false,
+  "updated_at": "2026-11-26T07:42:40.687412+00:00",
+  "paper_trading_enabled": true,
+  "data_source": "LOCAL",
+  "right_toolbar_visible": true,
+  "theme": "light"
+}

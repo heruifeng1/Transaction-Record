@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>交易系统 - 带自定义账户管理器</title>
+    <link rel="stylesheet" href="./charting_library/bundles/5299.dfdc35657b867323458e.css">
+    <link rel="stylesheet" href="./charting_library/bundles/7752.79a9dfa38610396b710f.css">
+    <script src="./charting_library/charting_library.standalone.js"></script>
+    <script src="./datafeeds/udf/dist/bundle.js"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #1e222d;
+        }
+
+        #main-container {
+            display: flex;
+            height: 100vh;
+        }
+
+        #chart-container {
+            flex: 1;
+            height: 100%;
+        }
+
+        #account-panel {
+            width: 320px;
+            background-color: #131722;
+            border-left: 1px solid #2a2e39;
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+        }
+
+        .panel-header {
+            padding: 12px 16px;
+            background-color: #1e222d;
+            border-bottom: 1px solid #2a2e39;
+            color: #d1d4dc;
+            font-size: 14px;
+            font-weight: 500;
+        }
+
+        .panel-section {
+            padding: 12px;
+            border-bottom: 1px solid #2a2e39;
+        }
+
+        .section-title {
+            color: #787b86;
+            font-size: 12px;
+            margin-bottom: 8px;
+            text-transform: uppercase;
+        }
+
+        .account-info {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+        }
+
+        .info-item {
+            background-color: #1e222d;
+            padding: 10px;
+            border-radius: 4px;
+        }
+
+        .info-label {
+            color: #787b86;
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+
+        .info-value {
+            color: #d1d4dc;
+            font-size: 16px;
+            font-weight: 600;
+        }
+
+        .info-value.profit {
+            color: #26a69a;
+        }
+
+        .info-value.loss {
+            color: #ef5350;
+        }
+
+        .table-container {
+            max-height: 200px;
+            overflow-y: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+
+        th {
+            text-align: left;
+            padding: 8px;
+            color: #787b86;
+            font-weight: normal;
+            position: sticky;
+            top: 0;
+            background-color: #1e222d;
+        }
+
+        td {
+            padding: 8px;
+            border-bottom: 1px solid #2a2e39;
+            color: #d1d4dc;
+        }
+
+        .side-buy {
+            color: #26a69a;
+        }
+
+        .side-sell {
+            color: #ef5350;
+        }
+
+        .refresh-btn {
+            background-color: #2962ff;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 12px;
+            margin-top: 8px;
+        }
+
+        .refresh-btn:hover {
+            background-color: #1e53e5;
+        }
+
+        .loading {
+            color: #787b86;
+            font-size: 12px;
+            padding: 20px;
+            text-align: center;
+        }
+
+        .empty-message {
+            color: #787b86;
+            font-size: 12px;
+            padding: 20px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="main-container">
+        <div id="chart-container"></div>
+        <div id="account-panel">
+            <div class="panel-header">账户管理器</div>
+
+            <div class="panel-section">
+                <div class="section-title">账户信息</div>
+                <div class="account-info">
+                    <div class="info-item">
+                        <div class="info-label">余额</div>
+                        <div class="info-value" id="balance">--</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">净值</div>
+                        <div class="info-value" id="equity">--</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">盈亏</div>
+                        <div class="info-value" id="pl">--</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">货币</div>
+                        <div class="info-value" id="currency">--</div>
+                    </div>
+                </div>
+                <button class="refresh-btn" onclick="refreshData()">刷新数据</button>
+            </div>
+
+            <div class="panel-section">
+                <div class="section-title">持仓 (<span id="position-count">0</span>)</div>
+                <div class="table-container" id="positions-table">
+                    <div class="loading">加载中...</div>
+                </div>
+            </div>
+
+            <div class="panel-section">
+                <div class="section-title">订单 (<span id="order-count">0</span>)</div>
+                <div class="table-container" id="orders-table">
+                    <div class="loading">加载中...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const TRADING_SERVER_URL = 'http://127.0.0.1:5002';
+
+        async function fetchAccountData() {
+            try {
+                const response = await fetch(`${TRADING_SERVER_URL}/api/account`);
+                if (response.ok) {
+                    const data = await response.json();
+                    updateAccountInfo(data);
+                }
+            } catch (error) {
+                console.error('获取账户数据失败:', error);
+            }
+        }
+
+        async function fetchPositions() {
+            try {
+                const response = await fetch(`${TRADING_SERVER_URL}/api/positions`);
+                if (response.ok) {
+                    const result = await response.json();
+                    if (result.s === 'ok') {
+                        updatePositionsTable(result.data);
+                    }
+                }
+            } catch (error) {
+                console.error('获取持仓数据失败:', error);
+            }
+        }
+
+        async function fetchOrders() {
+            try {
+                const response = await fetch(`${TRADING_SERVER_URL}/api/orders`);
+                if (response.ok) {
+                    const result = await response.json();
+                    if (result.s === 'ok') {
+                        updateOrdersTable(result.data);
+                    }
+                }
+            } catch (error) {
+                console.error('获取订单数据失败:', error);
+            }
+        }
+
+        function updateAccountInfo(data) {
+            document.getElementById('balance').textContent = formatNumber(data.balance);
+            document.getElementById('equity').textContent = formatNumber(data.equity);
+            document.getElementById('currency').textContent = data.currency || 'CNY';
+
+            const pl = data.pl || 0;
+            const plElement = document.getElementById('pl');
+            plElement.textContent = (pl >= 0 ? '+' : '') + formatNumber(pl);
+            plElement.className = 'info-value ' + (pl >= 0 ? 'profit' : 'loss');
+        }
+
+        function updatePositionsTable(positions) {
+            document.getElementById('position-count').textContent = positions.length;
+            const container = document.getElementById('positions-table');
+
+            if (positions.length === 0) {
+                container.innerHTML = '<div class="empty-message">暂无持仓</div>';
+                return;
+            }
+
+            let html = `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>代码</th>
+                            <th>方向</th>
+                            <th>数量</th>
+                            <th>均价</th>
+                            <th>盈亏</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+            `;
+
+            positions.forEach(pos => {
+                const pl = pos.pl || 0;
+                html += `
+                    <tr>
+                        <td>${pos.symbol}</td>
+                        <td class="side-${pos.side === 'buy' ? 'buy' : 'sell'}">${pos.side === 'buy' ? '买入' : '卖出'}</td>
+                        <td>${pos.qty}</td>
+                        <td>${pos.avgPrice.toFixed(2)}</td>
+                        <td class="${pl >= 0 ? 'profit' : 'loss'}">${pl >= 0 ? '+' : ''}${formatNumber(pl)}</td>
+                    </tr>
+                `;
+            });
+
+            html += '</tbody></table>';
+            container.innerHTML = html;
+        }
+
+        function updateOrdersTable(orders) {
+            document.getElementById('order-count').textContent = orders.length;
+            const container = document.getElementById('orders-table');
+
+            if (orders.length === 0) {
+                container.innerHTML = '<div class="empty-message">暂无订单</div>';
+                return;
+            }
+
+            let html = `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>代码</th>
+                            <th>方向</th>
+                            <th>数量</th>
+                            <th>价格</th>
+                            <th>状态</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+            `;
+
+            orders.forEach(order => {
+                const statusMap = {
+                    'working': '委托中',
+                    'filled': '已成交',
+                    'cancelled': '已取消',
+                    'rejected': '已拒绝'
+                };
+                html += `
+                    <tr>
+                        <td>${order.id.substring(0, 12)}...</td>
+                        <td>${order.symbol}</td>
+                        <td class="side-${order.side === 'buy' ? 'buy' : 'sell'}">${order.side === 'buy' ? '买入' : '卖出'}</td>
+                        <td>${order.qty}</td>
+                        <td>${order.price ? order.price.toFixed(2) : '市价'}</td>
+                        <td>${statusMap[order.status] || order.status}</td>
+                    </tr>
+                `;
+            });
+
+            html += '</tbody></table>';
+            container.innerHTML = html;
+        }
+
+        function formatNumber(num) {
+            return num.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+        }
+
+        function refreshData() {
+            fetchAccountData();
+            fetchPositions();
+            fetchOrders();
+        }
+
+        // 初始化 TradingView 图表
+        function initChart() {
+            const datafeed = new Datafeeds.UDFCompatibleDatafeed('http://127.0.0.1:5001/udf', undefined, {
+                maxResponseLength: 1000,
+                expectedOrder: 'latestFirst',
+            });
+
+            new TradingView.widget({
+                debug: true,
+                fullscreen: true,
+                symbol: 'ES=F',
+                interval: '1D',
+                container: 'chart-container',
+                datafeed: datafeed,
+                library_path: './charting_library/',
+                locale: 'zh',
+                disabled_features: ["use_localstorage_for_settings", "symbol_info"],
+                enabled_features: ["symbol_search"],
+                client_id: 'trading_platform_demo',
+                user_id: 'public_user',
+                theme: 'Dark',
+            });
+        }
+
+        // 页面加载完成后初始化
+        document.addEventListener('DOMContentLoaded', function() {
+            initChart();
+            refreshData();
+
+            // 定时刷新数据（每3秒）
+            setInterval(refreshData, 3000);
+        });
+    </script>
+</body>
+</html>

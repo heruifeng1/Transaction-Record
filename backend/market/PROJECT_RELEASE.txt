@@ -1,0 +1,9 @@
+TV Project release: 2026-09-20 mobile-resume-recovery
+Application build: 20260920.7
+TradingView library: external fixed package v31.1.0 (not included)
+Backend default port: 8001
+Pine source storage: server runtime/pine_scripts.json
+Pine compilation: server-side Node compiler bridge
+Browser Pine compile API: disabled
+Automated Python regression: 103 passed
+Frontend JS regression: passed

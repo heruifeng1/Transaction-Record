@@ -1,0 +1,84 @@
+// Tradovate Performance 成交复盘
+// 数据来自 Performance (4).csv，Pine 不能读取外部表格，成交对写死在脚本里。
+// 方向：买入时间早于卖出 = 多单；卖出时间更早 = 空单。
+// 每一笔的买入、卖出各一个三角形：蓝色向上是买入，红色向下是卖出。线段仍按盈亏着色。价格和盈亏在鼠标悬停时显示。
+// 标注用固定历史时间，不重绘。图表需包含 2026-11-12 至 2026-11-13，否则线段在屏幕外。
+
+//@version=6
+indicator("Tradovate 成交复盘", overlay = true, max_lines_count = 50, max_labels_count = 50)
+
+grp = "显示"
+tz = input.string("Asia/Shanghai", "时区", group = grp,
+     tooltip = "CSV 时间按此时区解释，默认北京时间。\n若进出场整体偏差约 14 小时，改为 America/Chicago（Tradovate 按交易所时区导出时）。")
+showLines  = input.bool(true, "显示线段", group = grp)
+showLabels = input.bool(true, "显示三角形", group = grp)
+
+type TvTrade
+    string root
+    bool   isLong
+    int    ey
+    int    emon
+    int    ed
+    int    eh
+    int    emin
+    int    esec
+    float  epx
+    int    xy
+    int    xmon
+    int    xd
+    int    xh
+    int    xmin
+    int    xsec
+    float  xpx
+    int    qty
+    float  pnl
+
+// array.from 不支持自定义类型，用 push 组装。
+loadTrades() =>
+    items = array.new<TvTrade>()
+    // MNQ 多：11/12 22:40:53 @ 28370.75 → 22:53:04 @ 28373.50
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 22, 40, 53, 28370.75, 2026, 11, 12, 22, 53,  4, 28373.50,  1,    5.50))
+    // MNQ 空：先卖 23:06:40 @ 28247.50，后买 23:08:58 @ 28220.25
+    array.push(items, TvTrade.new("MNQ", false, 2026, 11, 12, 23,  6, 40, 28247.50, 2026, 11, 12, 23,  8, 58, 28220.25,  1,   54.50))
+    // MNQ 多
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 23, 25, 26, 28335.75, 2026, 11, 12, 23, 51, 35, 28388.50,  1,  105.50))
+    // MNQ 多，同一买入分批止盈
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 23, 55, 28, 28456.50, 2026, 11, 12, 23, 58, 20, 28508.75,  1,  104.50))
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 23, 55, 28, 28456.50, 2026, 11, 12, 23, 59, 15, 28532.50,  1,  152.00))
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 23, 55, 28, 28456.50, 2026, 11, 13,  0,  0, 19, 28526.25,  1,  139.50))
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 12, 23, 55, 28, 28456.50, 2026, 11, 13,  0,  0, 43, 28524.00,  1,  135.00))
+    // MNQ 多，10 手
+    array.push(items, TvTrade.new("MNQ", true,  2026, 11, 13,  0,  6, 53, 28549.00, 2026, 11, 13,  0,  9, 26, 28595.00, 10,  920.00))
+    // MES 空：卖出早于买入
+    array.push(items, TvTrade.new("MES", false, 2026, 11, 13,  0,  6, 30,  7654.50, 2026, 11, 13,  0,  8,  9,  7658.75,  1,  -21.25))
+    array.push(items, TvTrade.new("MES", false, 2026, 11, 13,  0,  1, 22,  7649.25, 2026, 11, 13,  0,  8,  9,  7658.75,  1,  -47.50))
+    array.push(items, TvTrade.new("MES", false, 2026, 11, 12, 23,  9, 10,  7603.25, 2026, 11, 13,  0,  8,  9,  7658.75,  2, -555.00))
+    array.push(items, TvTrade.new("MES", false, 2026, 11, 12, 23,  2, 47,  7606.75, 2026, 11, 13,  0,  8,  9,  7658.75,  2, -520.00))
+    items
+
+drawTrade(TvTrade t) =>
+    if syminfo.root == t.root
+        int entryMs = timestamp(tz, t.ey, t.emon, t.ed, t.eh, t.emin, t.esec)
+        int exitMs  = timestamp(tz, t.xy, t.xmon, t.xd, t.xh, t.xmin, t.xsec)
+        color col = t.pnl >= 0 ? #26a69a : #ef5350
+        if showLines
+            line.new(entryMs, t.epx, exitMs, t.xpx, xloc = xloc.bar_time, color = col, width = 2)
+        if showLabels
+            string sideTxt = t.isLong ? "多" : "空"
+            string pnlTxt = (t.pnl > 0 ? "+" : "") + str.tostring(t.pnl, "#0.00")
+            string tip = sideTxt + "\n进场 " + str.tostring(t.epx, "#0.00") + "\n出场 " + str.tostring(t.xpx, "#0.00") + "\n盈亏 " + pnlTxt + "\n数量 " + str.tostring(t.qty)
+            int buyMs = t.isLong ? entryMs : exitMs
+            float buyPx = t.isLong ? t.epx : t.xpx
+            int sellMs = t.isLong ? exitMs : entryMs
+            float sellPx = t.isLong ? t.xpx : t.epx
+            label.new(buyMs, buyPx, "", xloc = xloc.bar_time, yloc = yloc.price, color = #2962FF, size = size.tiny, style = label.style_triangleup, tooltip = tip)
+            label.new(sellMs, sellPx, "", xloc = xloc.bar_time, yloc = yloc.price, color = #ef5350, size = size.tiny, style = label.style_triangledown, tooltip = tip)
+
+var bool drawn = false
+if barstate.islast and not drawn
+    drawn := true
+    trades = loadTrades()
+    int n = array.size(trades)
+    if n > 0
+        for i = 0 to n - 1
+            drawTrade(array.get(trades, i))

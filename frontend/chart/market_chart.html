@@ -1,0 +1,2390 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TradingView 图表</title>
+<link rel="icon" href="data:,">
+<script type="text/javascript">
+(function () {
+  "use strict";
+
+  // 支持两种入口：
+  //   /tv/                           -> /tv/static/*
+  //   /tv/static/market_chart.html   -> /tv/static/*
+  // 同样兼容根路径 / 与 /static/market_chart.html。
+  function detectPublicBasePath(pathname) {
+    var path = String(pathname || "/").replace(/\\/g, "/");
+    var marker = "/static/";
+    var index = path.lastIndexOf(marker);
+    if (index >= 0) return path.slice(0, index).replace(/\/+$/, "");
+
+    // 干净入口，例如 /tv/、/chart/。此时当前路径本身就是公开前缀。
+    path = path.replace(/\/+$/, "");
+    if (!path || path === "/") return "";
+    return path.charAt(0) === "/" ? path : ("/" + path);
+  }
+
+  var publicBase = detectPublicBasePath(location.pathname);
+  var staticBase = publicBase + "/static";
+  window.__appBasePath = publicBase;
+  window.__staticBase = staticBase;
+
+  // 这些脚本必须在主应用代码执行前按顺序同步加载。
+  [
+    staticBase + "/charting_library/charting_library.js",
+    staticBase + "/market_datafeed.js?v=9",
+    staticBase + "/paper_broker.js?v=6",
+    staticBase + "/price_alerts.js?v=2",
+    staticBase + "/replay.js?v=22",
+    staticBase + "/pine_runtime.js?v=62",
+    staticBase + "/pine_drawings.js?v=19",
+    staticBase + "/pine_editor.js?v=14",
+    staticBase + "/trade_marks.js?v=9"
+  ].forEach(function (src) {
+    document.write('<script type="text/javascript" src="' + src + '\"><\/script>');
+  });
+})();
+</script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  html[data-app-theme="dark"] {
+    --app-bg: #131722; --app-panel: #1e222d; --app-panel-2: #2a2e39;
+    --app-border: #363a45; --app-text: #d1d4dc; --app-text-2: #9598a1;
+    --app-muted: #787b86; --app-hover: rgba(255,255,255,.07); --app-shadow: rgba(0,0,0,.48);
+  }
+  html[data-app-theme="light"] {
+    --app-bg: #ffffff; --app-panel: #ffffff; --app-panel-2: #f0f3fa;
+    --app-border: #e0e3eb; --app-text: #131722; --app-text-2: #434651;
+    --app-muted: #787b86; --app-hover: rgba(19,23,34,.06); --app-shadow: rgba(0,0,0,.14);
+  }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--app-bg, #131722); color: var(--app-text, #d1d4dc);
+    font-family: -apple-system, "Segoe UI", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  #chart { width: 100%; flex: 1 1 auto; min-height: 0; position: relative; }
+  .error-message {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #ef5350; font-size: 14px; background: var(--app-bg, #131722);
+  }
+</style>
+</head>
+<body>
+
+<div id="chart"><div class="error-message">正在加载 TradingView 图表库…</div></div>
+
+<script type="text/javascript">
+(function () {
+  "use strict";
+
+  // Web 路径与服务器物理目录完全解耦。
+  // /tv/static/market_chart.html -> APP_BASE_PATH=/tv
+  // /chart/static/market_chart.html -> APP_BASE_PATH=/chart
+  // /static/market_chart.html -> APP_BASE_PATH=""
+  function detectAppBasePath() {
+    if (typeof window.__appBasePath === "string") return window.__appBasePath;
+    var pathname = String(location.pathname || "/");
+    var marker = "/static/";
+    var index = pathname.lastIndexOf(marker);
+    if (index >= 0) return pathname.slice(0, index).replace(/\/+$/, "");
+    pathname = pathname.replace(/\/+$/, "");
+    if (!pathname || pathname === "/") return "";
+    return pathname.charAt(0) === "/" ? pathname : ("/" + pathname);
+  }
+
+  var appBasePath = detectAppBasePath();
+  var apiBase = String(location.origin || "http://127.0.0.1:8001") + appBasePath;
+  var CLIENT_BUILD = "20260920.7";
+  var EXPECTED_BACKEND_BUILD = "20260920.7";
+  window.__clientBuild = CLIENT_BUILD;
+  window.__backendBuild = "";
+  window.__backendBuildMismatch = false;
+  window.__replayActive = false;
+  var serverTheme = "dark";
+  var serverRightToolbarVisible = true;
+  var serverPaperTradingEnabled = false;
+  window.__priceAlertActiveCount = 0;
+  window.__priceAlertTotalCount = 0;
+
+  function normalizeTheme(value) {
+    return String(value || "dark").toLowerCase() === "light" ? "light" : "dark";
+  }
+
+  function applyOuterTheme(value) {
+    serverTheme = normalizeTheme(value);
+    document.documentElement.setAttribute("data-app-theme", serverTheme);
+    window.__serverTheme = serverTheme;
+  }
+  applyOuterTheme(serverTheme);
+  var staticBase = window.__staticBase || (appBasePath + "/static");
+  window.__appBasePath = appBasePath;
+  window.__staticBase = staticBase;
+  window.__apiBase = apiBase;
+
+  // 外层自定义工具栏已移除；运行状态不再额外占用 TradingView 画布空间。
+  function setWs() { /* 状态由 TradingView 自身与 /api/health 提供，不渲染外层 UI */ }
+
+  // 页面状态与 URL 完全解耦。无论品种、周期、数据源、指标怎样变化，
+  // 地址栏都固定在公开入口（例如 /tv/），不写 query/hash。
+  var cleanPublicPath = (appBasePath ? appBasePath : "") + "/";
+  if (cleanPublicPath.charAt(0) !== "/") cleanPublicPath = "/" + cleanPublicPath;
+  var launchQuery = new URLSearchParams(location.search);
+  var launchSymbol = launchQuery.get("symbol");
+  var launchInterval = launchQuery.get("interval");
+  var launchMarks = [];
+  try {
+    var launchMarksRaw = launchQuery.get("marks");
+    if (launchMarksRaw) {
+      var parsedMarks = JSON.parse(launchMarksRaw);
+      if (Array.isArray(parsedMarks)) launchMarks = parsedMarks;
+    }
+  } catch (eMarks) { launchMarks = []; }
+  window.__tradeMarks = launchMarks;
+  window.__pendingJournalTrade = null;
+
+  function journalChartSymbol(raw) {
+    var token = String(raw || "").trim().split(/[\s.]+/)[0].toUpperCase();
+    return token ? ("LOCAL:" + token) : "";
+  }
+
+  function journalTrades(value) {
+    if (Array.isArray(value)) return value.filter(Boolean);
+    return value ? [value] : [];
+  }
+
+  function focusJournalTrade(tradeOrTrades) {
+    var trades = journalTrades(tradeOrTrades);
+    if (!trades.length) return;
+    var trade = trades[0];
+    window.__tradeMarks = trades;
+    var widget = window.tvWidget;
+    if (!widget || typeof widget.chart !== "function") {
+      window.__pendingJournalTrade = trades;
+      return;
+    }
+    var chart;
+    try {
+      chart = typeof widget.activeChart === "function" ? widget.activeChart() : widget.chart();
+    } catch (eChart) {
+      window.__pendingJournalTrade = trades;
+      return;
+    }
+    if (!chart) {
+      window.__pendingJournalTrade = trades;
+      return;
+    }
+    window.__pendingJournalTrade = null;
+    function draw() {
+      if (window.TradeMarks && typeof window.TradeMarks.show === "function") {
+        window.TradeMarks.show(chart, trades);
+      }
+    }
+    var symbol = journalChartSymbol(trade.symbol);
+    var current = "";
+    var resolution = "";
+    try { current = String(chart.symbol() || ""); } catch (eSym) { /* ignore */ }
+    try { resolution = String(chart.resolution() || ""); } catch (eRes0) { /* ignore */ }
+    var root = symbol.indexOf(":") >= 0 ? symbol.split(":")[1] : symbol;
+    // 成交标注不依赖 setSymbol / setResolution 的 dataReady。
+    // 行情请求挂起时那个回调不会执行，绘制就会被跳过。
+    if (symbol && current.toUpperCase().indexOf(root) === -1) {
+      try { chart.setSymbol(symbol, { dataReady: draw }); } catch (eSet) { /* ignore */ }
+    }
+    if (resolution !== "1") {
+      try { chart.setResolution("1", { dataReady: draw }); } catch (eRes) { /* ignore */ }
+    }
+    draw();
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.origin !== window.location.origin) return;
+    var data = event.data || {};
+    if (data.type === "journal:focus-order") focusJournalTrade(data.trades && data.trades.length ? data.trades : data.trade);
+    if (data.type === "journal:panel-visible") {
+      setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 50);
+    }
+  });
+  function enforceCleanPublicUrl() {
+    try {
+      if (location.pathname !== cleanPublicPath || location.search || location.hash) {
+        history.replaceState(null, "", cleanPublicPath);
+      }
+    } catch (e) { /* ignore */ }
+  }
+  enforceCleanPublicUrl();
+  window.addEventListener("hashchange", enforceCleanPublicUrl);
+  window.addEventListener("popstate", function () { setTimeout(enforceCleanPublicUrl, 0); });
+
+  // ---- 桌面端页面缩放锁 --------------------------------------------------
+  // 只锁浏览器/页面级缩放快捷键，不拦截 TradingView 图表自身的普通滚轮、
+  // 时间轴/价格轴缩放与拖动。手机端不启用。
+  var DESKTOP_LAYOUT_MIN_WIDTH = 768;
+  function isDesktopLayout() {
+    return window.innerWidth >= DESKTOP_LAYOUT_MIN_WIDTH;
+  }
+
+  function isPageZoomShortcut(event) {
+    if (!event || !(event.ctrlKey || event.metaKey)) return false;
+    var key = String(event.key || "").toLowerCase();
+    return key === "+" || key === "=" || key === "-" || key === "_" || key === "0";
+  }
+
+  function blockDesktopPageZoomKey(event) {
+    if (!isDesktopLayout() || !isPageZoomShortcut(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  // 外层页面没有业务缩放需求；这里阻止 Ctrl/Cmd + 滚轮导致整页缩放。
+  // TradingView 位于 iframe 中，iframe 内的滚轮事件不在这里拦截，因此图表缩放保持原生。
+  function blockOuterDesktopZoomWheel(event) {
+    if (!isDesktopLayout() || !(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+  }
+
+  document.addEventListener("keydown", blockDesktopPageZoomKey, true);
+  document.addEventListener("wheel", blockOuterDesktopZoomWheel, { capture: true, passive: false });
+
+  // Ctrl/Cmd +/-/0 在同源 TradingView iframe 内同样会触发浏览器页面缩放。
+  // 仅锁这些键盘组合；不锁 iframe 内 wheel，确保 K 线缩放手势不受影响。
+  var zoomLockDocuments = new WeakSet();
+  function installKeyboardZoomLockInDocument(doc) {
+    if (!doc || zoomLockDocuments.has(doc)) return;
+    try {
+      doc.addEventListener("keydown", blockDesktopPageZoomKey, true);
+      zoomLockDocuments.add(doc);
+    } catch (e) { /* cross-origin / document lifecycle */ }
+  }
+
+  function installChartIframeZoomLock() {
+    var frames = document.querySelectorAll("#chart iframe");
+    Array.prototype.forEach.call(frames, function (frame) {
+      try {
+        installKeyboardZoomLockInDocument(frame.contentDocument);
+        if (!frame.__desktopZoomLockBound) {
+          frame.__desktopZoomLockBound = true;
+          frame.addEventListener("load", function () {
+            try { installKeyboardZoomLockInDocument(frame.contentDocument); } catch (e) { /* ignore */ }
+          });
+        }
+      } catch (e) { /* ignore */ }
+    });
+  }
+
+  var chartFrameObserver = new MutationObserver(function () { installChartIframeZoomLock(); });
+  chartFrameObserver.observe(document.getElementById("chart"), { childList: true, subtree: true });
+  installChartIframeZoomLock();
+
+  // 启动状态由服务器 /api/preferences 覆盖；这里仅提供后端不可达时的安全默认值。
+  var startSymbol = "LOCAL:US.QQQ";
+  var startInterval = "1D";
+  var startExtended = false;
+  var pineParam = false;
+
+  var liveInfo = { count: 0, last: null };
+  var liveDebug = {}; // 实时链路调试计数：messages / klines / lastKline
+  window.liveInfo = liveInfo;
+  window.liveDebug = liveDebug;
+
+  // ---- 全局图表状态（供 PineEditor 添加指标/重建页面时恢复） ----
+  window.__chartState = { symbol: startSymbol, interval: startInterval, extended: startExtended };
+
+  // ---- 服务器级行情数据源 -------------------------------------------------
+  // 数据源选择由服务器保存。浏览器只读取/修改服务器设置，不使用 localStorage 保存 Provider。
+  var serverDataSource = "MOOMOO";
+  var dataSourceChoices = [
+    { value: "MOOMOO", name: "moomoo 美股" },
+    { value: "LOCAL", name: "本地美股" }
+  ];
+
+  function providerOfSymbol(symbol) {
+    var value = String(symbol || "").trim().toUpperCase();
+    if (value.indexOf("MOOMOO:") === 0) return "MOOMOO";
+    if (value.indexOf("LOCAL:") === 0) return "LOCAL";
+    return "";
+  }
+
+  function baseAssetOfSymbol(symbol) {
+    var value = String(symbol || "").trim().toUpperCase();
+    if (value.indexOf("MOOMOO:") === 0) value = value.slice(7);
+    if (value.indexOf("LOCAL:") === 0) value = value.slice(6);
+    if (!value) return "US.QQQ";
+    if (value.indexOf("US.") === 0) return value;
+    return "US." + value;
+  }
+
+  function symbolForDataSource(source, currentSymbol) {
+    source = String(source || "MOOMOO").toUpperCase();
+    var asset = baseAssetOfSymbol(currentSymbol);
+    if (source === "LOCAL") return "LOCAL:" + asset;
+    if (source === "MOOMOO") return "MOOMOO:" + asset;
+    return "MOOMOO:US.QQQ";
+  }
+
+  var chartStateSaveTimer = null;
+
+  function persistChartLocation() {
+    // 保留旧函数名以避免影响调用点，但它现在只做两件事：
+    // 1) 强制保持干净 URL；2) 把图表状态保存到服务器。
+    enforceCleanPublicUrl();
+    if (chartStateSaveTimer) clearTimeout(chartStateSaveTimer);
+    chartStateSaveTimer = setTimeout(function () {
+      var params = new URLSearchParams({
+        symbol: String(window.__chartState.symbol || ""),
+        interval: String(window.__chartState.interval || "1D"),
+        extended: window.__chartState.extended ? "1" : "0"
+      });
+      fetch(apiBase + "/api/preferences/chart?" + params.toString(), {
+        method: "POST",
+        headers: { "Accept": "application/json" }
+      }).catch(function () { /* 单机设置保存失败不打断图表 */ });
+    }, 250);
+  }
+
+  function setChartSymbol(symbol) {
+    symbol = String(symbol || "").trim();
+    if (!symbol) return;
+    window.__chartState.symbol = symbol;
+    persistChartLocation();
+    try {
+      if (window.tvWidget && window.tvWidget.chart()) window.tvWidget.chart().setSymbol(symbol);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadServerPreferences() {
+    return fetch(apiBase + "/api/preferences", { headers: { "Accept": "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("preferences unavailable")); })
+      .then(function (cfg) {
+        var backendBuild = String((cfg && cfg.app_build) || "");
+        window.__backendBuild = backendBuild;
+        window.__backendBuildMismatch = backendBuild !== EXPECTED_BACKEND_BUILD;
+        var selected = String((cfg && cfg.data_source) || "MOOMOO").toUpperCase();
+        var choices = cfg && Array.isArray(cfg.data_source_choices) ? cfg.data_source_choices : [];
+        if (choices.length) dataSourceChoices = choices;
+        serverDataSource = selected;
+        window.__serverDataSource = selected;
+        window.__dataSourceChoices = dataSourceChoices;
+        applyOuterTheme(cfg && cfg.theme ? cfg.theme : "dark");
+        serverRightToolbarVisible = !(cfg && cfg.right_toolbar_visible === false);
+        window.__serverRightToolbarVisible = serverRightToolbarVisible;
+        serverPaperTradingEnabled = !!(cfg && cfg.paper_trading_enabled);
+        window.__serverPaperTradingEnabled = serverPaperTradingEnabled;
+        if (cfg && cfg.symbol) window.__chartState.symbol = String(cfg.symbol);
+        if (cfg && cfg.interval) window.__chartState.interval = String(cfg.interval);
+        if (cfg && cfg.extended != null) window.__chartState.extended = !!cfg.extended;
+        // 服务器数据源是最终权威；若保存的品种属于另一交易所，则保留基础资产并转换前缀。
+        if (providerOfSymbol(window.__chartState.symbol) !== selected) {
+          window.__chartState.symbol = symbolForDataSource(selected, window.__chartState.symbol);
+          persistChartLocation();
+        }
+        if (launchSymbol) window.__chartState.symbol = String(launchSymbol);
+        if (launchInterval) window.__chartState.interval = String(launchInterval);
+        enforceCleanPublicUrl();
+        return cfg;
+      })
+      .catch(function () {
+        window.__backendBuild = "";
+        window.__backendBuildMismatch = true;
+        serverDataSource = "MOOMOO";
+        window.__serverDataSource = serverDataSource;
+        window.__dataSourceChoices = dataSourceChoices;
+        applyOuterTheme("dark");
+        serverRightToolbarVisible = true;
+        window.__serverRightToolbarVisible = true;
+        serverPaperTradingEnabled = false;
+        window.__serverPaperTradingEnabled = false;
+      });
+  }
+
+  function parseJsonResponse(response) {
+    return response.text().then(function (text) {
+      var data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (e) { /* non-JSON response */ }
+      return { response: response, data: data, text: text };
+    });
+  }
+
+  function postServerDataSource(source) {
+    // 主接口使用 /api/preferences；同时保留两条兼容路由。
+    // 这样 Nginx/旧项目如果曾对嵌套路由做过特殊处理，也不会因路径差异导致切换失败。
+    var requests = [
+      { url: apiBase + "/api/preferences?data_source=" + encodeURIComponent(source), method: "POST" },
+      { url: apiBase + "/api/preferences/data-source?source=" + encodeURIComponent(source), method: "POST" },
+      { url: apiBase + "/api/config?data_source=" + encodeURIComponent(source), method: "POST" }
+    ];
+
+    function attempt(index, lastError) {
+      if (index >= requests.length) return Promise.reject(lastError || new Error("数据源保存接口不可用"));
+      var req = requests[index];
+      return fetch(req.url, { method: req.method, headers: { "Accept": "application/json" } })
+        .then(parseJsonResponse)
+        .then(function (result) {
+          var r = result.response;
+          var data = result.data;
+          if (r.ok && data && data.s === "ok") return data;
+          var message = (data && data.errmsg) || ("HTTP " + r.status);
+          var error = new Error(message);
+          error.status = r.status;
+          // 404/405 说明当前入口不支持这条兼容路由，继续尝试下一条。
+          if (r.status === 404 || r.status === 405) return attempt(index + 1, error);
+          throw error;
+        })
+        .catch(function (error) {
+          // 网络错误不能靠换同一后端的别名路由解决，直接抛出。
+          if (error && typeof error.status === "number") throw error;
+          throw error;
+        });
+    }
+
+    return attempt(0, null);
+  }
+
+  function saveServerDataSource(source) {
+    source = String(source || "").trim().toUpperCase();
+    if (!source || source === serverDataSource) return Promise.resolve(source);
+    return postServerDataSource(source).then(function (data) {
+      serverDataSource = String(data.data_source || source).toUpperCase();
+      window.__serverDataSource = serverDataSource;
+      var targetSymbol = symbolForDataSource(serverDataSource, window.__chartState.symbol);
+      window.__chartState.symbol = targetSymbol;
+
+      // 不刷新页面：更新 Datafeed 的 Provider 元数据，然后只切换主序列。
+      if (window.__marketDatafeed && typeof window.__marketDatafeed.setServerDataSource === "function") {
+        try { window.__marketDatafeed.setServerDataSource(serverDataSource, dataSourceChoices); } catch (e0) { /* ignore */ }
+      }
+      if (typeof window.__tvRefreshNativeMenu === "function") {
+        try { window.__tvRefreshNativeMenu(); } catch (e1) { /* ignore */ }
+      }
+      persistChartLocation();
+      enforceCleanPublicUrl();
+
+      var chart = null;
+      try {
+        chart = window.tvWidget && typeof window.tvWidget.activeChart === "function"
+          ? window.tvWidget.activeChart()
+          : (window.tvWidget && typeof window.tvWidget.chart === "function" ? window.tvWidget.chart() : null);
+        if (window.tvWidget && typeof window.tvWidget.resetCache === "function") window.tvWidget.resetCache();
+      } catch (e2) { /* ignore */ }
+      if (!chart || typeof chart.setSymbol !== "function") return serverDataSource;
+
+      return Promise.resolve(chart.setSymbol(targetSymbol)).then(function () {
+        enforceCleanPublicUrl();
+        return serverDataSource;
+      });
+    });
+  }
+
+
+  function saveServerTheme(theme) {
+    theme = normalizeTheme(theme);
+    return fetch(apiBase + "/api/preferences/theme?theme=" + encodeURIComponent(theme), {
+      method: "POST",
+      headers: { "Accept": "application/json" }
+    }).then(parseJsonResponse).then(function (result) {
+      if (!result.response.ok || !result.data || result.data.s !== "ok") {
+        throw new Error((result.data && result.data.errmsg) || ("HTTP " + result.response.status));
+      }
+      return normalizeTheme(result.data.theme || theme);
+    });
+  }
+
+  function saveServerRightToolbar(visible) {
+    return fetch(apiBase + "/api/preferences/right-toolbar?visible=" + (visible ? "1" : "0"), {
+      method: "POST",
+      headers: { "Accept": "application/json" }
+    }).then(parseJsonResponse).then(function (result) {
+      if (!result.response.ok || !result.data || result.data.s !== "ok") {
+        throw new Error((result.data && result.data.errmsg) || ("HTTP " + result.response.status));
+      }
+      serverRightToolbarVisible = !!result.data.right_toolbar_visible;
+      window.__serverRightToolbarVisible = serverRightToolbarVisible;
+      return serverRightToolbarVisible;
+    });
+  }
+
+  function saveServerPaperTrading(enabled) {
+    return fetch(apiBase + "/api/preferences/paper-trading?enabled=" + (enabled ? "1" : "0"), {
+      method: "POST",
+      headers: { "Accept": "application/json" }
+    }).then(parseJsonResponse).then(function (result) {
+      if (!result.response.ok || !result.data || result.data.s !== "ok") {
+        throw new Error((result.data && result.data.errmsg) || ("HTTP " + result.response.status));
+      }
+      serverPaperTradingEnabled = !!result.data.paper_trading_enabled;
+      window.__serverPaperTradingEnabled = serverPaperTradingEnabled;
+      return serverPaperTradingEnabled;
+    });
+  }
+
+  function switchNativeTheme(widget, theme) {
+    var nextTheme = normalizeTheme(theme);
+    if (!widget || typeof widget.changeTheme !== "function") return Promise.reject(new Error("TradingView 主题 API 不可用"));
+    return Promise.resolve(widget.changeTheme(nextTheme)).then(function () {
+      applyOuterTheme(nextTheme);
+      if (typeof window.__tvRefreshNativeMenu === "function") {
+        try { window.__tvRefreshNativeMenu(); } catch (e0) { /* ignore */ }
+      }
+      return saveServerTheme(nextTheme).catch(function (err) {
+        // 主题已经通过官方 API 生效；服务器保存失败只提示，不回滚当前界面。
+        throw err;
+      });
+    });
+  }
+
+  window.__pinePending = null;   // {compiled, consumed}：待注册/恢复的自定义指标
+  window.__pineOpen = pineParam; // widget 重建后保持编辑器打开
+  window.__pineLastStudyTitle = null;
+
+  // Pine 脚本、当前脚本和最近指标都由服务器持久化。启动阶段先取 bootstrap，
+  // custom_indicators_getter 再从 /api/pine/library 获取服务器编译产物。
+  function loadServerPineBootstrap() {
+    return fetch(apiBase + "/api/pine/bootstrap", { headers: { "Accept": "application/json" }, cache: "no-store" })
+      .then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (!resp.ok || !data || data.s !== "ok") throw new Error((data && data.errmsg) || ("HTTP " + resp.status));
+          window.__pineLastStudyTitle = data.last_study_title || (data.last_compiled && data.last_compiled.title) || null;
+          if (data.last_compiled && data.last_compiled.metainfo) {
+            window.__pinePending = { compiled: data.last_compiled, restore: true };
+          }
+          return data;
+        });
+      });
+  }
+
+  // 指标持久化：刷新前有什么指标，刷新后就恢复什么指标（不含库自动添加的成交量）
+  var STUDIES_KEY = "tv_chart_studies_v1";
+  function normalizeStudyInputsForCreate(values) {
+    var out = {};
+    (values || []).forEach(function (row) {
+      if (!row || row.id == null) return;
+      out[String(row.id)] = row.value;
+    });
+    return out;
+  }
+
+  function saveStudies(chart) {
+    try {
+      if (!chart || typeof chart.getAllStudies !== "function") return;
+      // getAllStudies 返回 Promise；异步读取后按指标名去重保存（同名只保留一份）
+      Promise.resolve(chart.getAllStudies()).then(function (studies) {
+        try {
+          var seen = {};
+          var list = [];
+          (studies || []).forEach(function (st) {
+            if (!st || !st.name) return;
+            if (/^volume$/i.test(String(st.name).trim())) return;
+            var nm = String(st.name);
+            if (seen[nm]) return;
+            seen[nm] = true;
+            var inputs = {};
+            try {
+              if (typeof chart.getStudyById === "function") {
+                var api = chart.getStudyById(st.id);
+                if (api && typeof api.getInputValues === "function") {
+                  inputs = normalizeStudyInputsForCreate(api.getInputValues());
+                }
+              }
+            } catch (e0) { /* use defaults on restore */ }
+            list.push({ name: nm, inputs: inputs });
+          });
+          // 维护同步快照：pagehide 时异步 Promise 不会完成，用快照同步写入 localStorage
+          window.__pineStudiesSnapshot = list;
+          localStorage.setItem(STUDIES_KEY, JSON.stringify(list));
+        } catch (e1) { /* ignore */ }
+      }).catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  function repairStudyPane(chart, studyId) {
+    try {
+      if (!chart || !studyId || typeof chart.getStudyById !== "function") return;
+      var study = chart.getStudyById(studyId);
+      if (!study) return;
+      if (typeof study.isVisible === "function" && study.isVisible() === false && typeof study.setVisible === "function") {
+        study.setVisible(true);
+      }
+      var paneIndex = typeof study.paneIndex === "function" ? study.paneIndex() : 0;
+      if (paneIndex > 0 && typeof chart.getPanes === "function") {
+        var panes = chart.getPanes();
+        var pane = panes && panes[paneIndex];
+        if (pane) {
+          if (typeof pane.isCollapsed === "function" && pane.isCollapsed() && typeof pane.restore === "function") pane.restore();
+          if (typeof pane.getHeight === "function" && typeof pane.setHeight === "function") {
+            var h = Number(pane.getHeight() || 0);
+            if (!isFinite(h) || h < 90) pane.setHeight(140);
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function restoreStudies(chart) {
+    try {
+      if (!chart || typeof chart.createStudy !== "function") return;
+      // 全局防重：onChartReady 可能触发多次（widget 重建），只恢复一次
+      if (window.__restoreStudiesDone) return;
+      window.__restoreStudiesDone = true;
+      var raw = localStorage.getItem(STUDIES_KEY);
+      if (!raw) return;
+      var lastTitle = window.__pineLastStudyTitle || null;
+      var list = JSON.parse(raw) || [];
+      var done = false;
+      function doRestore() {
+        if (done) return;
+        done = true;
+        // getAllStudies 返回 Promise；先取已存在指标名，幂等恢复
+        Promise.resolve(chart.getAllStudies()).then(function (existing) {
+          var names = {};
+          (existing || []).forEach(function (st) {
+            if (st && st.name) names[String(st.name)] = true;
+          });
+          var createdAny = false;
+          var seen = {};
+          list.forEach(function (it) {
+            if (!it || !it.name) return;
+            var nm = String(it.name);
+            if (lastTitle && nm === String(lastTitle)) return;
+            // 同名指标只恢复一份（localStorage 可能残留历史重复记录）
+            if (seen[nm]) return;
+            seen[nm] = true;
+            if (names[nm]) return;
+            try {
+              var created = chart.createStudy(it.name, false, false, it.inputs || {});
+              createdAny = true;
+              if (created && typeof created.then === "function") {
+                created.then(function (id) { repairStudyPane(chart, id); }, function () { /* ignore stale/unsupported study */ });
+              }
+            } catch (e) { /* ignore */ }
+          });
+          // 数据就绪时创建的指标，Charting Library 的 Study Engine 可能只执行最后一根 bar
+          // （历史逐根重放缺失，Pine 画线/标签全部堆在同一根）。
+          // resetData() 触发引擎全量重放：指标重算全部历史 bar，画线/标签恢复逐根分布。
+          if (createdAny) {
+            setTimeout(function () {
+              try { if (typeof chart.resetData === "function") chart.resetData(); } catch (eReset) { /* ignore */ }
+            }, 400);
+          }
+        }).catch(function () { /* ignore */ });
+      }
+      // 关键：必须在主序列数据就绪后再 createStudy。
+      // 数据未就绪时创建，Charting Library 的 Study Engine 只会执行最后一根 bar，
+      // 导致 Pine 画线/标签全部堆在同一根（历史逐根重放缺失）。
+      var readyAt = 0;
+      function scheduleRestore(delay) {
+        setTimeout(function () { if (!done && Date.now() >= readyAt) doRestore(); }, delay);
+      }
+      if (typeof chart.dataReady === "function") {
+        try {
+          var ready = chart.dataReady(function () { readyAt = Date.now() + 400; scheduleRestore(600); });
+          if (ready === true) { readyAt = Date.now() + 400; scheduleRestore(600); }
+        } catch (e0) { scheduleRestore(600); }
+      } else {
+        scheduleRestore(600);
+      }
+      // 兜底定时器：dataReady 回调在自定义 datafeed 下可能不触发/过早
+      [2500, 4200, 6500].forEach(function (delay) {
+        setTimeout(function () { if (!done && Date.now() >= readyAt) doRestore(); }, delay);
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function installStudyVisibilityWatcher(chart, onNewStudy) {
+    if (!chart || typeof chart.getAllStudies !== "function") return function () {};
+    var known = new Set();
+    try { chart.getAllStudies().forEach(function (st) { if (st && st.id) known.add(String(st.id)); }); } catch (e0) { /* ignore */ }
+    var timer = setInterval(function () {
+      try {
+        chart.getAllStudies().forEach(function (st) {
+          if (!st || !st.id || /^volume$/i.test(String(st.name || "").trim())) return;
+          var id = String(st.id);
+          if (known.has(id)) return;
+          known.add(id);
+          repairStudyPane(chart, st.id);
+          try { if (typeof onNewStudy === "function") onNewStudy(st); } catch (eNew) { /* ignore */ }
+          try {
+            var api = chart.getStudyById(st.id);
+            if (api && typeof api.onDataLoaded === "function") {
+              api.onDataLoaded().subscribe(null, function () { repairStudyPane(chart, st.id); }, true);
+            }
+          } catch (e1) { /* ignore */ }
+        });
+      } catch (e2) { /* ignore */ }
+    }, 350);
+    return function () { clearInterval(timer); };
+  }
+
+  // 回放/数据重置后，等待主序列重新就绪，再修复所有指标窗格。
+  // 数据重算由 TradingView 官方 Study Engine 自己完成；这里不删除/重建指标，避免丢失输入参数与样式。
+  function refreshStudiesAfterDataReload(chart) {
+    if (!chart || typeof chart.getAllStudies !== "function") return;
+    var finished = false;
+    function repairAll() {
+      if (finished) return;
+      try {
+        chart.getAllStudies().forEach(function (st) {
+          if (!st || !st.id || /^volume$/i.test(String(st.name || "").trim())) return;
+          repairStudyPane(chart, st.id);
+          try {
+            var api = chart.getStudyById(st.id);
+            if (api && typeof api.onDataLoaded === "function") {
+              api.onDataLoaded().subscribe(null, function () { repairStudyPane(chart, st.id); }, true);
+            }
+          } catch (e0) { /* ignore */ }
+        });
+      } catch (e1) { /* ignore */ }
+    }
+    try {
+      if (typeof chart.dataReady === "function") {
+        var ready = chart.dataReady(function () { repairAll(); finished = true; });
+        if (ready === true) { repairAll(); finished = true; }
+      }
+    } catch (e2) { /* fallback timers below */ }
+    [120, 450, 1000].forEach(function (delay) {
+      setTimeout(function () { if (!finished) repairAll(); }, delay);
+    });
+  }
+
+
+  var replayStudyReloadTimer = null;
+  function reloadReplayDataForNewStudy(chart, studyId) {
+    if (!window.__replayActive || !chart) return;
+    if (replayStudyReloadTimer) clearTimeout(replayStudyReloadTimer);
+    replayStudyReloadTimer = setTimeout(function () {
+      replayStudyReloadTimer = null;
+      try { if (window.tvWidget && typeof window.tvWidget.resetCache === "function") window.tvWidget.resetCache(); } catch (e0) { /* ignore */ }
+      try { if (typeof chart.resetData === "function") chart.resetData(); } catch (e1) { /* ignore */ }
+      try { refreshStudiesAfterDataReload(chart); } catch (e2) { /* ignore */ }
+      // 新指标在回放中创建时，Study Engine 需要一次以回放游标为终点的历史重取。
+      // 再补一次目标窗格修复，避免副图在数据回来前保持 0 高度/不可见。
+      [180, 600, 1400].forEach(function (delay) {
+        setTimeout(function () { try { repairStudyPane(chart, studyId); } catch (e3) {} }, delay);
+      });
+    }, 120);
+  }
+
+  // 画线持久化 v2：本定制库不含官方 getLineToolsState/applyLineToolsState 依赖的 feature，
+  // 改用 getAllShapes + getShapeById 提取各画线点集，createShape/createMultipointShape 恢复。
+  // 键名用 v2：iframe 内库会向 tv_chart_linetools_v1 写入其内部格式，避免冲突覆盖。
+  var LINETOOLS_KEY = "tv_chart_linetools_v2";
+  function collectLineTools(chart) {
+    try {
+      var shapes = chart.getAllShapes();
+      if (!shapes || !shapes.length) return [];
+      var list = [];
+      shapes.forEach(function (sh) {
+        try {
+          if (window.TradeMarks && typeof window.TradeMarks.isOwned === "function" && window.TradeMarks.isOwned(sh.id)) return;
+          var full = chart.getShapeById(sh.id);
+          var src = full && full._source;
+          if (!src) return;
+          if (src.customization && src.customization.disableSave) return;
+          var pts = src._points;
+          if (!pts || !pts.length) return;
+          var clean = [];
+          for (var i = 0; i < pts.length; i++) {
+            var p = pts[i];
+            if (p.time === undefined || p.price === undefined) continue;
+            var o = { time: p.time, price: p.price };
+            if (p.offset !== undefined) o.offset = p.offset;
+            clean.push(o);
+          }
+          if (clean.length) list.push({ name: sh.name, points: clean });
+        } catch (e) { /* 跳过单个形状 */ }
+      });
+      return list;
+    } catch (e) { return []; }
+  }
+  function saveLineTools(chart) {
+    try {
+      if (!chart || typeof chart.getAllShapes !== "function") return;
+      var list = collectLineTools(chart);
+      localStorage.setItem(LINETOOLS_KEY, JSON.stringify(list));
+    } catch (e) { /* ignore */ }
+  }
+  function restoreLineTools(chart) {
+    try {
+      if (!chart || typeof chart.createShape !== "function") return;
+      var raw = localStorage.getItem(LINETOOLS_KEY);
+      if (!raw) return;
+      var list;
+      try { list = JSON.parse(raw); } catch (e) { return; }
+      if (!Array.isArray(list)) { localStorage.removeItem(LINETOOLS_KEY); return; }
+      if (!list.length) return;
+      // 图表上已有画线则不重复恢复（忽略日志系统临时成交标注）
+      try {
+        var existing = chart.getAllShapes();
+        var userExisting = (existing || []).filter(function (sh) {
+          if (window.TradeMarks && typeof window.TradeMarks.isOwned === "function" && window.TradeMarks.isOwned(sh.id)) return false;
+          try {
+            var full = chart.getShapeById(sh.id);
+            if (full && full._source && full._source.customization && full._source.customization.disableSave) return false;
+          } catch (eSh) { /* ignore */ }
+          return true;
+        });
+        if (userExisting.length) return;
+      } catch (e0) { /* ignore */ }
+      list.forEach(function (item) {
+        try {
+          var pts = [];
+          for (var i = 0; i < (item.points || []).length; i++) {
+            var p = item.points[i];
+            if (p.time !== undefined && p.price !== undefined) {
+              pts.push({ time: p.time, price: p.price });
+            }
+          }
+          if (!pts.length) return;
+          var opts = { shape: item.name };
+          if (pts.length === 1) {
+            chart.createShape(pts[0], opts);
+          } else {
+            chart.createMultipointShape(pts, opts);
+          }
+        } catch (e) { /* 跳过单个画线 */ }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  // 删除指标同步：最近 Pine 指标若已不在图表上，清除服务器恢复记录。
+  function syncLastStudy(chart) {
+    try {
+      var title = window.__pineLastStudyTitle || null;
+      if (!title || !chart || typeof chart.getAllStudies !== "function") return;
+      // getAllStudies 返回 Promise；异步判断指标是否仍在图表上
+      Promise.resolve(chart.getAllStudies()).then(function (studies) {
+        var found = false;
+        (studies || []).forEach(function (st) {
+          if (st && String(st.name) === String(title)) found = true;
+        });
+        if (!found) {
+          window.__pineLastStudyTitle = null;
+          fetch(apiBase + "/api/pine/state", {
+            method: "POST",
+            headers: { "Accept": "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify({ last_study_id: null, last_study_title: null })
+          }).catch(function () { /* next editor action can retry */ });
+        }
+      }).catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  // 本地部署不需要交易终端的默认面板：收起对象树 / 账户管理器，移除成交量面板
+  // 移除图表上的成交量副图（库默认布局会在数据加载后自动添加，需多时间点重复移除）
+  function removeAutoVolume(chart) {
+    try {
+      if (!chart || typeof chart.getAllStudies !== "function") return;
+      // getAllStudies 返回 Promise；异步处理成交量副图移除
+      Promise.resolve(chart.getAllStudies()).then(function (studies) {
+        (studies || []).forEach(function (st) {
+          if (st && /^volume$/i.test(String(st.name || "").trim())) {
+            try {
+              if (typeof chart.removeEntity === "function") chart.removeEntity(st.id);
+            } catch (e2) { /* ignore */ }
+          }
+        });
+      }).catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  function tidyChartLayout(widget) {
+    // 桌面端恢复 TradingView 原生右侧工具栏（数据窗口 / 对象树等）；
+    // 手机端继续隐藏，避免挤占有限画布。
+    var desktop = window.innerWidth > 767;
+    try {
+      if (widget && typeof widget.widgetbar === "function") {
+        widget.widgetbar().then(function (wb) {
+          if (!wb) return;
+          try {
+            if (typeof wb.changeWidgetBarVisibility === "function") {
+              wb.changeWidgetBarVisibility(desktop && serverRightToolbarVisible);
+            }
+          } catch (e) { /* ignore */ }
+        }).catch(function () { /* ignore */ });
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      var am = null;
+      if (widget && typeof widget.accountManager === "function") am = widget.accountManager();
+      else if (widget && widget.accountManager) am = widget.accountManager;
+      if (am && typeof am.setAccountManagerVisibilityMode === "function") {
+        am.setAccountManagerVisibilityMode(serverPaperTradingEnabled ? "normal" : "minimized");
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      var chart = widget && typeof widget.chart === "function" ? widget.chart() : null;
+      removeAutoVolume(chart);
+    } catch (e) { /* ignore */ }
+  }
+
+  function syncResponsiveNativeChrome(widget) {
+    var desktop = window.innerWidth > 767;
+    try {
+      if (widget && typeof widget.widgetbar === "function") {
+        widget.widgetbar().then(function (wb) {
+          if (wb && typeof wb.changeWidgetBarVisibility === "function") {
+            wb.changeWidgetBarVisibility(desktop && serverRightToolbarVisible);
+          }
+        }).catch(function () { /* ignore */ });
+      }
+    } catch (e0) { /* ignore */ }
+
+    // 手机端隐藏截图按钮本体，避免 TradingView 自适应工具栏留下空槽；
+    // 桌面端恢复。仅修改当前 DOM 展示，不修改 charting_library 文件。
+    try {
+      var frames = document.querySelectorAll("#chart iframe");
+      Array.prototype.forEach.call(frames, function (frame) {
+        var doc = frame.contentDocument;
+        if (!doc) return;
+        var shot = doc.getElementById("header-toolbar-screenshot");
+        if (shot) shot.style.display = desktop ? "" : "none";
+      });
+    } catch (e1) { /* ignore */ }
+  }
+
+  // ---- 原生顶部主菜单 -------------------------------------------------------
+  // 桌面端：TradingView 官方 createDropdown，align=right；在 v31.1.0 中
+  // rightCustomElements 位于 Screenshot 后，因此按钮自然显示在相机图标右侧。
+  // 手机端：TradingView 官方 createButton 创建按钮；仅调整该原生 toolbar item 的
+  // flex order，使其位于 Symbol Search 左侧。抽屉挂载到 Charting Library iframe 的
+  // document.body，不在外层页面包裹菜单。
+  function installNativeMainMenu(widget) {
+    var MOBILE_MAX_WIDTH = 767;
+    var HAMBURGER_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M4 6.5h16M4 12h16M4 17.5h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+    var mobileButton = null;
+    var desktopDropdown = null;
+    var resizeTimer = null;
+    var destroyed = false;
+    var dropdownGeneration = 0;
+    var drawer = null;
+    var drawerDoc = null;
+    var drawerKeyHandler = null;
+    // TradingView Widget Bar 的显示状态只用于桌面菜单开关。
+    // 初始值与 widget 初始化配置保持一致；所有菜单切换均走官方 Widget Bar API。
+    var rightToolbarVisible = window.innerWidth > MOBILE_MAX_WIDTH && serverRightToolbarVisible;
+
+    function activeChart() {
+      try {
+        if (typeof widget.activeChart === "function") return widget.activeChart();
+        if (typeof widget.chart === "function") return widget.chart();
+      } catch (e) { /* ignore */ }
+      return null;
+    }
+
+    function showNativeNotice(title, body) {
+      // 优先使用 TradingView 官方对话框：标题由我们控制，不再显示浏览器/IP 标题。
+      try {
+        if (widget && typeof widget.showNoticeDialog === "function") {
+          widget.showNoticeDialog({
+            title: String(title || "提示"),
+            body: String(body || ""),
+            callback: function () {}
+          });
+          return;
+        }
+      } catch (e0) { /* fallback below */ }
+
+      // 极少数初始化早期 showNoticeDialog 尚不可用时，使用页面内提示，不调用 alert()。
+      try {
+        var old = document.getElementById("tv-app-notice");
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var box = document.createElement("div");
+        box.id = "tv-app-notice";
+        box.setAttribute("role", "status");
+        box.style.cssText = "position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:2147483647;max-width:min(88vw,520px);padding:11px 14px;border-radius:8px;background:#2a2e39;color:#d1d4dc;box-shadow:0 6px 24px rgba(0,0,0,.35);font:13px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;";
+        box.textContent = String(title || "提示") + "：" + String(body || "");
+        document.body.appendChild(box);
+        setTimeout(function () { if (box && box.parentNode) box.parentNode.removeChild(box); }, 4200);
+      } catch (e1) { /* silent */ }
+    }
+
+    function getWidgetBar() {
+      if (!widget || typeof widget.widgetbar !== "function") {
+        return Promise.reject(new Error("TradingView Widget Bar API 不可用"));
+      }
+      return widget.widgetbar().then(function (wb) {
+        if (!wb) throw new Error("TradingView Widget Bar 尚未就绪");
+        return wb;
+      });
+    }
+
+    function setRightToolbarVisible(visible) {
+      return getWidgetBar().then(function (wb) {
+        if (typeof wb.changeWidgetBarVisibility !== "function") {
+          throw new Error("当前 TradingView 版本不支持右侧工具栏显示切换");
+        }
+        wb.changeWidgetBarVisibility(!!visible);
+        rightToolbarVisible = !!visible;
+        serverRightToolbarVisible = !!visible;
+        window.__serverRightToolbarVisible = serverRightToolbarVisible;
+        refreshNativeMenu();
+        return saveServerRightToolbar(!!visible).catch(function (err) {
+          showNativeNotice("右侧工具栏设置保存失败", String((err && err.message) || err || "保存失败"));
+          return !!visible;
+        });
+      });
+    }
+
+    function openObjectTree() {
+      return getWidgetBar().then(function (wb) {
+        // showPage 是 v31.1.0 Widget Bar API 的原生页切换；
+        // 先显式显示整列，避免用户此前通过菜单隐藏后无法重新打开对象树。
+        if (typeof wb.changeWidgetBarVisibility === "function") wb.changeWidgetBarVisibility(true);
+        if (typeof wb.showPage !== "function") {
+          throw new Error("当前 TradingView 版本不支持对象树页面切换");
+        }
+        wb.showPage("object_tree");
+        rightToolbarVisible = true;
+        serverRightToolbarVisible = true;
+        window.__serverRightToolbarVisible = true;
+        refreshNativeMenu();
+        saveServerRightToolbar(true).catch(function () { /* object tree remains open even if persistence fails */ });
+      });
+    }
+
+    function setPaperTradingUi(enabled, openManager) {
+      serverPaperTradingEnabled = !!enabled;
+      window.__serverPaperTradingEnabled = serverPaperTradingEnabled;
+      try {
+        if (window.__paperBroker && typeof window.__paperBroker.setEnabled === "function") {
+          window.__paperBroker.setEnabled(serverPaperTradingEnabled);
+        }
+      } catch (e0) { /* ignore */ }
+      try {
+        if (window.__paperBroker && typeof window.__paperBroker.setAccountManagerVisible === "function") {
+          window.__paperBroker.setAccountManagerVisible(serverPaperTradingEnabled && !!openManager);
+        }
+      } catch (e1) { /* ignore */ }
+      refreshNativeMenu();
+    }
+
+    function togglePaperTrading() {
+      var next = !serverPaperTradingEnabled;
+      return saveServerPaperTrading(next).then(function (enabled) {
+        setPaperTradingUi(enabled, enabled);
+        if (enabled) {
+          showNativeNotice("模拟交易已开启", "所有订单只在本服务器模拟执行，不会发送到券商。账户数据保存在 runtime 目录。 ");
+        }
+        return enabled;
+      });
+    }
+
+    function openPaperAccount() {
+      if (!serverPaperTradingEnabled) {
+        showNativeNotice("模拟交易", "请先开启模拟交易。 ");
+        return;
+      }
+      setPaperTradingUi(true, true);
+    }
+
+    function runMenuAction(action) {
+      var chart = activeChart();
+      try { if (typeof widget.closePopupsAndDialogs === "function") widget.closePopupsAndDialogs(); } catch (e0) { /* ignore */ }
+      if (String(action || "").indexOf("source:") === 0) {
+        var source = String(action).slice(7).toUpperCase();
+        saveServerDataSource(source).catch(function (err) {
+          var message = String((err && err.message) || err || "未知错误");
+          if (message === "HTTP 404" || message === "HTTP 405" || /接口不可用/.test(message)) {
+            message = "服务器数据源接口尚未加载。请重启 8001 后端服务后再试。";
+          }
+          showNativeNotice("数据源切换失败", message);
+        });
+        return;
+      }
+      if (action === "symbol") {
+        try { if (chart) chart.executeActionById("symbolSearch"); } catch (e1) { /* ignore */ }
+        return;
+      }
+      if (action === "indicator") {
+        try { if (chart) chart.executeActionById("insertIndicator"); } catch (e2) { /* ignore */ }
+        return;
+      }
+      if (action === "settings") {
+        try { if (chart) chart.executeActionById("chartProperties"); } catch (e3) { /* ignore */ }
+        return;
+      }
+      if (action === "object_tree") {
+        openObjectTree().catch(function (err) {
+          showNativeNotice("对象树", String((err && err.message) || err || "打开失败"));
+        });
+        return;
+      }
+      if (action === "right_toolbar") {
+        setRightToolbarVisible(!rightToolbarVisible).catch(function (err) {
+          showNativeNotice("右侧工具栏", String((err && err.message) || err || "切换失败"));
+        });
+        return;
+      }
+      if (action === "theme") {
+        var nextTheme = serverTheme === "dark" ? "light" : "dark";
+        switchNativeTheme(widget, nextTheme).catch(function (err) {
+          showNativeNotice("主题保存失败", String((err && err.message) || err || "服务器主题设置保存失败"));
+        });
+        return;
+      }
+      if (action === "paper_trading") {
+        togglePaperTrading().catch(function (err) {
+          showNativeNotice("模拟交易切换失败", String((err && err.message) || err || "切换失败"));
+        });
+        return;
+      }
+      if (action === "paper_account") {
+        openPaperAccount();
+        return;
+      }
+      if (action === "alert_add") {
+        if (window.__priceAlerts && typeof window.__priceAlerts.addCurrent === "function") {
+          window.__priceAlerts.addCurrent();
+        } else {
+          showNativeNotice("价格警报", "警报控制器尚未就绪，请稍后重试。");
+        }
+        return;
+      }
+      if (action === "alert_manage") {
+        if (window.__priceAlerts && typeof window.__priceAlerts.showSummary === "function") {
+          window.__priceAlerts.showSummary();
+        } else {
+          showNativeNotice("价格警报", "警报控制器尚未就绪，请稍后重试。");
+        }
+        return;
+      }
+      if (action === "pine") {
+        try { if (window.PineEditor && typeof PineEditor.open === "function") PineEditor.open(); } catch (e4) { /* ignore */ }
+        return;
+      }
+      if (action === "refresh") {
+        try { if (typeof widget.resetCache === "function") widget.resetCache(); } catch (e5) { /* ignore */ }
+        try { if (chart && typeof chart.resetData === "function") chart.resetData(); } catch (e6) { /* ignore */ }
+      }
+    }
+
+    // 暴露菜单动作，供顶部「警报」快捷按钮复用
+    window.__runMenuAction = runMenuAction;
+
+    function menuItems() {
+      var sourceItems = (dataSourceChoices || []).map(function (row) {
+        var value = String((row && row.value) || "").toUpperCase();
+        var name = String((row && row.name) || value || "数据源");
+        var active = value === serverDataSource;
+        return {
+          key: "source:" + value,
+          icon: active ? "●" : "○",
+          title: name + (active ? "  ✓" : ""),
+          desc: active ? "当前服务器数据源" : "切换行情数据源",
+          section: "行情"
+        };
+      }).filter(function (item) { return item.key !== "source:"; });
+
+      var commonItems = [
+        { key: "symbol", icon: "⌕", title: "品种搜索", desc: "搜索当前数据源的交易品种", section: "图表" },
+        { key: "indicator", icon: "ƒ", title: "指标", desc: "打开 TradingView 指标面板", section: "图表" },
+        { key: "settings", icon: "⚙", title: "图表设置", desc: "打开原生图表设置", section: "图表" },
+        { key: "alert_add", icon: "⏰", title: "添加价格警报", desc: "按当前实时价格创建服务器警报", section: "警报" },
+        { key: "alert_manage", icon: "◉", title: "警报" + (window.__priceAlertActiveCount ? "  " + window.__priceAlertActiveCount : ""), desc: "查看当前品种警报；价格轴 + 号可在任意价格创建", section: "警报" },
+        { key: "theme", icon: serverTheme === "dark" ? "☾" : "☀", title: "深色模式" + (serverTheme === "dark" ? "  ✓" : ""), desc: serverTheme === "dark" ? "切换到浅色主题" : "切换到 TradingView 原生深色主题", section: "外观" },
+        { key: "paper_trading", icon: serverPaperTradingEnabled ? "●" : "○", title: "模拟交易" + (serverPaperTradingEnabled ? "  ✓" : ""), desc: serverPaperTradingEnabled ? "关闭 Paper Trading" : "开启服务器模拟账户与原生交易控件", section: "交易" }
+      ];
+      if (serverPaperTradingEnabled) {
+        commonItems.push({ key: "paper_account", icon: "₮", title: "模拟账户", desc: "打开 TradingView 原生账户管理器", section: "交易" });
+      }
+      // 对象树 / 数据窗口所在的 Widget Bar 仅在桌面端提供。
+      // 手机端仍由 right_toolbar featureset 保持隐藏。
+      if (window.innerWidth > MOBILE_MAX_WIDTH) {
+        commonItems.push(
+          { key: "object_tree", icon: "☷", title: "对象树", desc: "打开 TradingView 原生对象树", section: "工具" },
+          {
+            key: "right_toolbar",
+            icon: "▥",
+            title: "右侧工具栏" + (rightToolbarVisible ? "  ✓" : ""),
+            desc: rightToolbarVisible ? "隐藏数据窗口 / 对象树侧栏" : "显示数据窗口 / 对象树侧栏",
+            section: "工具"
+          }
+        );
+      }
+      commonItems.push(
+        { key: "pine", icon: "P", title: "Pine 编辑器", desc: "打开本地 Pine 编辑器", section: "工具" },
+        { key: "refresh", icon: "↻", title: "刷新行情", desc: "清理缓存并重新拉取数据", section: "工具" }
+      );
+      return sourceItems.concat(commonItems);
+    }
+
+    function dropdownItems() {
+      return menuItems().map(function (item) {
+        return {
+          title: (item.icon ? item.icon + "  " : "") + item.title,
+          onSelect: function () { runMenuAction(item.key); }
+        };
+      });
+    }
+
+    function lowestCommonAncestor(a, b) {
+      var seen = new Set();
+      var n = a;
+      while (n) { seen.add(n); n = n.parentElement; }
+      n = b;
+      while (n) {
+        if (seen.has(n)) return n;
+        n = n.parentElement;
+      }
+      return null;
+    }
+
+    function directChildOf(parent, node) {
+      var current = node;
+      while (current && current.parentElement && current.parentElement !== parent) current = current.parentElement;
+      return current && current.parentElement === parent ? current : null;
+    }
+
+    function placeMobileButtonBeforeSearch() {
+      if (!mobileButton || !mobileButton.ownerDocument) return false;
+      var doc = mobileButton.ownerDocument;
+      var search = doc.getElementById("header-toolbar-symbol-search");
+      if (!search || !mobileButton.isConnected) return false;
+      var common = lowestCommonAncestor(mobileButton, search);
+      if (!common) return false;
+      var group = directChildOf(common, mobileButton);
+      if (!group) return false;
+      // 不移动 TradingView DOM 节点，只调整当前原生 toolbar item 的 flex 顺序。
+      // 这比 insertBefore 更不容易干扰 React 的内部节点生命周期。
+      group.style.order = "-1000";
+      group.setAttribute("data-tv-native-menu-mobile", "1");
+      return true;
+    }
+
+    function retryMobilePlacement() {
+      [0, 40, 120, 350, 800].forEach(function (delay) {
+        setTimeout(function () {
+          if (!destroyed && mobileButton) placeMobileButtonBeforeSearch();
+        }, delay);
+      });
+    }
+
+    function renderDrawerItems() {
+      if (!drawer || !drawerDoc) return;
+      var list = drawer.querySelector(".tvnm-list");
+      if (!list) return;
+      list.innerHTML = "";
+      var lastSection = "";
+      menuItems().forEach(function (item) {
+        if (item.section && item.section !== lastSection) {
+          var section = drawerDoc.createElement("div");
+          section.className = "tvnm-section";
+          section.textContent = item.section;
+          list.appendChild(section);
+          lastSection = item.section;
+        }
+        var btn = drawerDoc.createElement("button");
+        btn.type = "button";
+        btn.className = "tvnm-item";
+        btn.dataset.action = item.key;
+        btn.innerHTML = '<span class="tvnm-icon"></span><span class="tvnm-copy"><span class="tvnm-title"></span><span class="tvnm-desc"></span></span>';
+        btn.querySelector(".tvnm-icon").textContent = item.icon || "•";
+        btn.querySelector(".tvnm-title").textContent = item.title;
+        btn.querySelector(".tvnm-desc").textContent = item.desc;
+        btn.addEventListener("click", function () {
+          closeDrawer();
+          setTimeout(function () { runMenuAction(item.key); }, 0);
+        });
+        list.appendChild(btn);
+      });
+    }
+
+    function refreshNativeMenu() {
+      if (drawer) {
+        renderDrawerItems();
+        updateDrawerMeta();
+      }
+      if (desktopDropdown && typeof desktopDropdown.applyOptions === "function") {
+        try { desktopDropdown.applyOptions({ items: dropdownItems() }); } catch (e) { /* ignore */ }
+      }
+    }
+
+    function ensureDrawer() {
+      if (!mobileButton || !mobileButton.ownerDocument) return null;
+      var doc = mobileButton.ownerDocument;
+      if (drawer && drawerDoc === doc && drawer.isConnected) return drawer;
+
+      drawerDoc = doc;
+      var old = doc.getElementById("tv-native-main-menu-drawer");
+      if (old) old.remove();
+      var oldStyle = doc.getElementById("tv-native-main-menu-style");
+      if (oldStyle) oldStyle.remove();
+
+      var style = doc.createElement("style");
+      style.id = "tv-native-main-menu-style";
+      style.textContent = [
+        "#tv-native-main-menu-drawer{position:fixed;inset:0;z-index:10000;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif}",
+        "#tv-native-main-menu-drawer .tvnm-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.46);opacity:0;transition:opacity .18s ease}",
+        "#tv-native-main-menu-drawer .tvnm-panel{position:absolute;left:0;top:0;bottom:0;width:68vw;background:var(--color-bg-primary,#131722);color:var(--color-text-primary,#d1d4dc);box-shadow:6px 0 24px rgba(0,0,0,.35);transform:translateX(-102%);transition:transform .2s ease;display:flex;flex-direction:column;padding:max(8px,env(safe-area-inset-top)) 0 max(8px,env(safe-area-inset-bottom))}",
+        "#tv-native-main-menu-drawer.tvnm-open{pointer-events:auto}",
+        "#tv-native-main-menu-drawer.tvnm-open .tvnm-backdrop{opacity:1}",
+        "#tv-native-main-menu-drawer.tvnm-open .tvnm-panel{transform:translateX(0)}",
+        "#tv-native-main-menu-drawer .tvnm-head{height:52px;display:flex;align-items:center;justify-content:flex-start;padding:0 16px;border-bottom:1px solid var(--color-border-primary-neutral,#2a2e39);font-size:16px;font-weight:650;letter-spacing:.2px;flex:none}",
+        "#tv-native-main-menu-drawer .tvnm-list{padding:4px 8px 12px;overflow:auto;-webkit-overflow-scrolling:touch}",
+        "#tv-native-main-menu-drawer .tvnm-section{padding:12px 10px 5px;color:var(--color-text-secondary,#787b86);font-size:10px;line-height:14px;font-weight:600;letter-spacing:.08em}",
+        "#tv-native-main-menu-drawer .tvnm-item{display:flex;align-items:center;gap:10px;width:100%;border:0;border-radius:9px;background:transparent;color:inherit;text-align:left;padding:9px 10px;cursor:pointer;font:inherit}",
+        "#tv-native-main-menu-drawer .tvnm-item:active{background:var(--color-bg-secondary,#1e222d)}",
+        "#tv-native-main-menu-drawer .tvnm-icon{display:flex;align-items:center;justify-content:center;width:27px;height:27px;flex:none;border-radius:7px;background:var(--color-bg-secondary,#1e222d);color:var(--color-text-primary,#d1d4dc);font-size:14px;font-weight:600}",
+        "#tv-native-main-menu-drawer .tvnm-copy{display:block;min-width:0;flex:1}",
+        "#tv-native-main-menu-drawer .tvnm-title{display:block;font-size:13px;line-height:18px;font-weight:550}",
+        "#tv-native-main-menu-drawer .tvnm-desc{display:block;margin-top:1px;color:var(--color-text-secondary,#787b86);font-size:10px;line-height:14px;white-space:normal}",
+        "#tv-native-main-menu-drawer .tvnm-meta{margin:8px 12px 4px;padding:9px 10px;border-radius:9px;background:var(--color-bg-secondary,#1e222d);color:var(--color-text-secondary,#787b86);font-size:10px;line-height:15px;overflow-wrap:anywhere}"
+      ].join("");
+      doc.head.appendChild(style);
+
+      drawer = doc.createElement("div");
+      drawer.id = "tv-native-main-menu-drawer";
+      drawer.setAttribute("aria-hidden", "true");
+      drawer.innerHTML = '<div class="tvnm-backdrop"></div><aside class="tvnm-panel" role="dialog" aria-modal="true" aria-label="主菜单"><div class="tvnm-head"><span>菜单</span></div><div class="tvnm-meta"></div><div class="tvnm-list"></div></aside>';
+      renderDrawerItems();
+      drawer.querySelector(".tvnm-backdrop").addEventListener("click", closeDrawer);
+      doc.body.appendChild(drawer);
+
+      drawerKeyHandler = function (event) {
+        if (event.key === "Escape" && drawer && drawer.classList.contains("tvnm-open")) closeDrawer();
+      };
+      doc.addEventListener("keydown", drawerKeyHandler);
+      return drawer;
+    }
+
+    function updateDrawerMeta() {
+      if (!drawer) return;
+      var meta = drawer.querySelector(".tvnm-meta");
+      if (!meta) return;
+      var symbol = window.__chartState && window.__chartState.symbol ? window.__chartState.symbol : "";
+      var resolution = window.__chartState && window.__chartState.interval ? window.__chartState.interval : "";
+      meta.textContent = "数据源 " + serverDataSource + " · " + (serverTheme === "dark" ? "深色" : "浅色") + " · " + (serverPaperTradingEnabled ? "模拟交易开启 · " : "") + (symbol || "当前图表") + (resolution ? " · " + resolution : "");
+    }
+
+    function openDrawer() {
+      var el = ensureDrawer();
+      if (!el) return;
+      renderDrawerItems();
+      updateDrawerMeta();
+      el.classList.add("tvnm-open");
+      el.setAttribute("aria-hidden", "false");
+      if (mobileButton) mobileButton.setAttribute("aria-expanded", "true");
+    }
+
+    function closeDrawer() {
+      if (!drawer) return;
+      drawer.classList.remove("tvnm-open");
+      drawer.setAttribute("aria-hidden", "true");
+      if (mobileButton) mobileButton.setAttribute("aria-expanded", "false");
+    }
+
+    function toggleDrawer() {
+      if (drawer && drawer.classList.contains("tvnm-open")) {
+        closeDrawer();
+        return;
+      }
+      openDrawer();
+    }
+
+    function buildMobileButton() {
+      if (mobileButton) return;
+      mobileButton = widget.createButton({ align: "left", useTradingViewStyle: false });
+      mobileButton.id = "tv-native-main-menu-button";
+      mobileButton.title = "菜单";
+      mobileButton.setAttribute("role", "button");
+      mobileButton.setAttribute("tabindex", "0");
+      mobileButton.setAttribute("aria-label", "菜单");
+      mobileButton.setAttribute("aria-haspopup", "dialog");
+      mobileButton.setAttribute("aria-expanded", "false");
+      mobileButton.innerHTML = HAMBURGER_SVG;
+      mobileButton.style.display = "flex";
+      mobileButton.style.alignItems = "center";
+      mobileButton.style.justifyContent = "center";
+      mobileButton.style.width = "38px";
+      mobileButton.style.height = "38px";
+      mobileButton.style.padding = "0";
+      mobileButton.style.color = "inherit";
+      mobileButton.style.cursor = "pointer";
+      mobileButton.style.userSelect = "none";
+      mobileButton.addEventListener("click", toggleDrawer);
+      mobileButton.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          toggleDrawer();
+        }
+      });
+      retryMobilePlacement();
+    }
+
+    function removeMobileButton() {
+      closeDrawer();
+      if (drawerKeyHandler && drawerDoc) {
+        try { drawerDoc.removeEventListener("keydown", drawerKeyHandler); } catch (e0) { /* ignore */ }
+      }
+      drawerKeyHandler = null;
+      if (drawer && drawer.isConnected) drawer.remove();
+      drawer = null;
+      drawerDoc = null;
+      if (mobileButton) {
+        try { widget.removeButton(mobileButton); } catch (e1) { /* ignore */ }
+      }
+      mobileButton = null;
+    }
+
+    function buildDesktopDropdown() {
+      if (desktopDropdown) return;
+      var generation = ++dropdownGeneration;
+      widget.createDropdown({
+        align: "right",
+        title: "",
+        tooltip: "菜单",
+        icon: HAMBURGER_SVG,
+        items: dropdownItems()
+      }).then(function (api) {
+        if (destroyed || generation !== dropdownGeneration || window.innerWidth <= MOBILE_MAX_WIDTH) {
+          try { api.remove(); } catch (e0) { /* ignore */ }
+          return;
+        }
+        desktopDropdown = api;
+      }).catch(function () { /* ignore */ });
+    }
+
+    function removeDesktopDropdown() {
+      dropdownGeneration++;
+      if (!desktopDropdown) return;
+      try { desktopDropdown.remove(); } catch (e) { /* ignore */ }
+      desktopDropdown = null;
+    }
+
+    function syncMode() {
+      if (destroyed) return;
+      if (window.innerWidth <= MOBILE_MAX_WIDTH) {
+        removeDesktopDropdown();
+        buildMobileButton();
+        retryMobilePlacement();
+      } else {
+        removeMobileButton();
+        buildDesktopDropdown();
+      }
+    }
+
+    function onResize() {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        syncMode();
+        syncResponsiveNativeChrome(widget);
+      }, 100);
+    }
+
+    window.__tvRefreshNativeMenu = refreshNativeMenu;
+
+    widget.headerReady().then(function () {
+      if (destroyed || window.tvWidget !== widget) return;
+      syncMode();
+      syncResponsiveNativeChrome(widget);
+      window.addEventListener("resize", onResize, { passive: true });
+    }).catch(function () { /* ignore */ });
+
+    return function destroyNativeMainMenu() {
+      destroyed = true;
+      if (window.__tvRefreshNativeMenu === refreshNativeMenu) window.__tvRefreshNativeMenu = null;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      window.removeEventListener("resize", onResize);
+      removeDesktopDropdown();
+      removeMobileButton();
+    };
+  }
+
+  function mountChart() {
+    // 已保存的 Pine 指标会在 Widget 初始化阶段预注册，正常添加不需要重建。
+    // 只有新建/结构已变更的脚本才回退重建。重建时旧 Replay 用 suspendForRebuild()
+    // 静默销毁：不发出“退出回放”状态，避免交易控件和其他 UI 短暂闪回实时模式。
+    var rebuildReplaySnapshot = window.__replayRebuildSnapshot || null;
+    window.__replayRebuildSnapshot = null;
+    if (window.tvReplay) {
+      try {
+        if (!rebuildReplaySnapshot && typeof window.tvReplay.isActive === "function" && window.tvReplay.isActive() && typeof window.tvReplay.snapshot === "function") {
+          rebuildReplaySnapshot = window.tvReplay.snapshot();
+        }
+        if (typeof window.tvReplay.suspendForRebuild === "function") {
+          var suspendedSnapshot = window.tvReplay.suspendForRebuild();
+          if (!rebuildReplaySnapshot && suspendedSnapshot) rebuildReplaySnapshot = suspendedSnapshot;
+        } else if (typeof window.tvReplay.isActive === "function" && window.tvReplay.isActive()) {
+          window.tvReplay.exit(!rebuildReplaySnapshot);
+        }
+      } catch (e) { /* ignore */ }
+    }
+    if (window.__tvNativeMenuDestroy) {
+      try { window.__tvNativeMenuDestroy(); } catch (e0) { /* ignore */ }
+      window.__tvNativeMenuDestroy = null;
+    }
+    if (window.__priceAlerts && typeof window.__priceAlerts.destroy === "function") {
+      try { window.__priceAlerts.destroy(); } catch (eAlert0) { /* ignore */ }
+    }
+    window.__priceAlerts = null;
+    if (window.__marketDatafeed && typeof window.__marketDatafeed.destroy === "function") {
+      try { window.__marketDatafeed.destroy(); } catch (eDatafeed0) { /* ignore */ }
+    }
+    window.__marketDatafeed = null;
+    if (window.tvWidget) {
+      try { window.tvWidget.remove(); } catch (e) { /* ignore */ }
+      window.tvWidget = null;
+    }
+    if (window.__tvPersistTimer) {
+      clearInterval(window.__tvPersistTimer);
+      window.__tvPersistTimer = null;
+    }
+    if (window.__tvStudyWatcherDestroy) {
+      try { window.__tvStudyWatcherDestroy(); } catch (eStudy) { /* ignore */ }
+      window.__tvStudyWatcherDestroy = null;
+    }
+    var chartEl = document.getElementById("chart");
+    chartEl.innerHTML = '<div class="error-message">正在加载 TradingView 图表库…</div>';
+
+    var datafeed = MarketDatafeed({
+      apiBase: apiBase,
+      // 日志开发服务把 /chart/ws 转给行情服务时会把连接掐断，图表会反复清空。
+      wsBase: appBasePath === "/chart" ? "ws://127.0.0.1:5001" : "",
+      extendedTime: window.__chartState.extended,
+      onLiveUpdate: function (bar) {
+        liveInfo.count++;
+        liveInfo.last = bar;
+        setWs("ok", "实时推送中");
+      },
+      debug: liveDebug
+    });
+    window.__marketDatafeed = datafeed;
+
+    var desktopNativeTools = window.innerWidth > 767;
+    var enabledFeatures = [
+      "header_widget",
+      "symbol_search",
+      "symbol_info",
+      "header_screenshot",
+      "iframe_loading_same_origin",
+      "timeframes_toolbar",
+      // 注意：saveload_separate_drawings_storage 会让库加载缺失的
+      // chart-storage-library-http chunk（404 导致初始化挂起）。画线持久化由
+      // 本页 v2 逻辑（getAllShapes + createShape）独立实现，无需该 feature。
+      "right_toolbar",
+      "keep_object_tree_widget_in_right_toolbar",
+      "trading_account_manager",
+      "order_panel",
+      "buy_sell_buttons",
+      "broker_button",
+      "chart_crosshair_menu",
+      // 与官网顶部工具栏对齐：图表类型/撤销重做/设置/全屏/前往到/快速搜索
+      "header_chart_type",
+      "header_undo_redo",
+      "header_settings",
+      "header_fullscreen_button",
+      "go_to_date",
+      "header_quick_search"
+    ];
+    // 保留 Widget Bar 功能本身，手机端/用户关闭时只隐藏显示。这样响应式切换
+    // 不需要重建页面或重新加载 TradingView。
+    if (!desktopNativeTools || !serverRightToolbarVisible) enabledFeatures.push("hide_right_toolbar");
+    var disabledFeatures = ["open_account_manager"];
+
+    var priceAlertController = null;
+    if (window.TVPriceAlerts && typeof window.TVPriceAlerts.create === "function") {
+      priceAlertController = window.TVPriceAlerts.create({
+        apiBase: apiBase,
+        getWidget: function () { return window.tvWidget; },
+        onCountChanged: function (activeCount, totalCount) {
+          window.__priceAlertActiveCount = Number(activeCount || 0);
+          window.__priceAlertTotalCount = Number(totalCount || 0);
+          if (typeof window.__tvRefreshNativeMenu === "function") window.__tvRefreshNativeMenu();
+          if (typeof window.__updateAlertBadge === "function") window.__updateAlertBadge();
+        }
+      });
+      window.__priceAlerts = priceAlertController;
+    }
+
+    window.tvWidget = new TradingView.widget({
+      fullscreen: false,
+      autosize: true,
+      symbol: window.__chartState.symbol,
+      interval: window.__chartState.interval,
+      container: "chart",
+      datafeed: datafeed,
+      library_path: staticBase + "/charting_library/",
+      locale: "zh",
+      timezone: "Asia/Shanghai",
+      theme: serverTheme,
+      debug: false,
+      // 官方推荐的自定义价格警报入口：扩展原生 Crosshair/Shape context menu。
+      context_menu: priceAlertController ? priceAlertController.contextMenu : undefined,
+      // 底部时间区间快捷栏（与官网一致：1天→5天→1个月→3个月→6个月→YTD→1年→5年→全部）
+      // 注：6个月用 1D 分辨率（OpenD 对 120 分钟历史请求挂起，退化为日线）
+      time_frames: [
+        { text: "1d", resolution: "1", title: "1天" },
+        { text: "5d", resolution: "5", title: "5天" },
+        { text: "1m", resolution: "30", title: "1个月" },
+        { text: "3m", resolution: "60", title: "3个月" },
+        { text: "6m", resolution: "1D", title: "6个月" },
+        { text: "12m", resolution: "1D", title: "YTD" },
+        { text: "1y", resolution: "1W", title: "1年" },
+        { text: "5y", resolution: "1W", title: "5年" },
+        { text: "1000y", resolution: "1M", title: "全部" }
+      ],
+      enabled_features: enabledFeatures,
+      // 桌面端显示原生右侧工具栏（数据窗口/对象树）；手机端由 disabledFeatures 隐藏。
+      disabled_features: disabledFeatures,
+      widgetbar: {
+        details: false,
+        watchlist: false,
+        news: false,
+        datawindow: true
+      },
+      broker_config: {
+        configFlags: {
+          showQuantityInsteadOfAmount: true,
+          supportPositions: true,
+          supportClosePosition: true,
+          supportPartialClosePosition: true,
+          supportMarketOrders: true,
+          supportLimitOrders: true,
+          supportStopOrders: true,
+          supportStopLimitOrders: false,
+          supportOrderBrackets: false,
+          supportPositionBrackets: false,
+          supportMarketBrackets: false,
+          supportModifyOrderPrice: true,
+          supportEditAmount: true,
+          supportModifyBrackets: false,
+          supportPLUpdate: true,
+          supportOrdersHistory: false,
+          supportExecutions: true,
+          supportDemoLiveSwitcher: false,
+          supportLevel2Data: false,
+          supportMargin: false,
+          showNotificationsLog: false
+        }
+      },
+      broker_factory: function (host) {
+        try { if (window.__paperBroker && typeof window.__paperBroker.destroy === "function") window.__paperBroker.destroy(); } catch (e0) {}
+        window.__paperBroker = new PaperBroker(host, { apiBase: apiBase, enabled: serverPaperTradingEnabled });
+        if (typeof window.__paperBroker.setReplayActive === "function") {
+          window.__paperBroker.setReplayActive(!!window.__replayActive);
+        }
+        return window.__paperBroker;
+      },
+      overrides: { "mainSeriesProperties.style": 1 },
+      custom_indicators_getter: function (PineJS) {
+        return (PineEditor.libraryStudies || PineEditor.pendingStudies)(PineJS);
+      }
+    });
+
+    var widget = window.tvWidget;
+
+    // 若主题由 TradingView 内部模板等方式发生变化，同步外层回放控件与菜单状态。
+    try {
+      if (widget && typeof widget.subscribe === "function") {
+        widget.subscribe("chart_theme_changed", function (themeName) {
+          applyOuterTheme(themeName);
+          if (typeof window.__tvRefreshNativeMenu === "function") window.__tvRefreshNativeMenu();
+        });
+      }
+    } catch (eTheme) { /* ignore */ }
+
+    // 原生顶部主菜单：桌面相机右侧；手机搜索框左侧。
+    window.__tvNativeMenuDestroy = installNativeMainMenu(widget);
+
+    // K线回放（与 TradingView 官网交互一致）
+    window.tvReplay = TVReplay.create({
+      widget: widget,
+      datafeed: datafeed,
+      apiBase: apiBase,
+      extendedTime: window.__chartState.extended,
+      onStateChange: function (active) {
+        window.__replayActive = !!active;
+        try {
+          if (window.__paperBroker && typeof window.__paperBroker.setReplayActive === "function") {
+            window.__paperBroker.setReplayActive(!!active);
+            if (active && serverPaperTradingEnabled && typeof window.__paperBroker.notify === "function") {
+              window.__paperBroker.notify("回放模式", "历史回放期间已暂停实时模拟交易，退出回放后自动恢复。", 1);
+            }
+          }
+        } catch (e0) { /* ignore */ }
+      },
+      onDataReloaded: function () {
+        try { refreshStudiesAfterDataReload(widget.chart()); } catch (e0) { /* ignore */ }
+      }
+    });
+    tvReplay.init();
+
+    // 顶部「警报」按钮（对齐官网：位于 指标 与 回放 之间；点击打开警报列表）
+    (function createAlertHeaderButton() {
+      if (!widget || typeof widget.createButton !== "function") return;
+      var doCreate = function () {
+        var alertBtn = null;
+        try { alertBtn = widget.createButton({ align: "left", useTradingViewStyle: false }); } catch (e) { return; }
+        if (!alertBtn) return;
+        alertBtn.setAttribute("title", "警报");
+        alertBtn.setAttribute("aria-label", "警报");
+        alertBtn.setAttribute("data-tv-header-alert", "1");
+        alertBtn.innerHTML =
+          '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" style="display:block;flex:none">' +
+          '<path d="M12 2a6 6 0 0 0-6 6v3.5L4.5 15l.5 1h14l.5-1L18 11.5V8a6 6 0 0 0-6-6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>' +
+          '<path d="M10 19a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>' +
+          '<span style="margin-left:5px">警报</span>';
+        alertBtn.style.cssText =
+          "display:inline-flex;align-items:center;justify-content:center;gap:2px;height:34px;padding:0 8px;" +
+          "color:inherit;font-size:12px;line-height:1;cursor:pointer;background:transparent;border:0;border-radius:5px;" +
+          "transition:background .15s,color .15s;";
+        alertBtn.addEventListener("click", function () {
+          if (typeof window.__runMenuAction === "function") window.__runMenuAction("alert_manage");
+          else if (window.__priceAlerts && typeof window.__priceAlerts.showSummary === "function") window.__priceAlerts.showSummary();
+        });
+        // 警报数量徽标（活跃警报数 >0 时显示红点）
+        function updateBadge() {
+          try {
+            var n = Number(window.__priceAlertActiveCount || 0);
+            var badge = alertBtn.querySelector(".tv-alert-badge");
+            if (n > 0) {
+              if (!badge) {
+                badge = document.createElement("span");
+                badge.className = "tv-alert-badge";
+                badge.style.cssText = "margin-left:4px;min-width:16px;height:16px;line-height:16px;padding:0 4px;border-radius:8px;background:#f23645;color:#fff;font-size:10px;text-align:center;flex:none;";
+                alertBtn.appendChild(badge);
+              }
+              badge.textContent = String(n);
+            } else if (badge && badge.parentNode) {
+              badge.parentNode.removeChild(badge);
+            }
+          } catch (e) { /* ignore */ }
+        }
+        window.__updateAlertBadge = updateBadge;
+        updateBadge();
+      };
+      try {
+        if (typeof widget.headerReady === "function") {
+          widget.headerReady().then(doCreate).catch(function () { doCreate(); });
+        } else {
+          doCreate();
+        }
+      } catch (e) { /* ignore */ }
+    })();
+
+    // 底部图表控制栏：注入「前往到」和「电子交易时间」按钮（对齐官网底部状态栏）
+    (function injectBottomTools(widget) {
+      if (!widget) return;
+      var BTN_STYLE =
+        "display:inline-flex;align-items:center;justify-content:center;gap:2px;height:28px;padding:0 8px;" +
+        "color:inherit;font-size:11px;line-height:1;cursor:pointer;background:transparent;border:0;border-radius:4px;" +
+        "transition:background .15s,color .15s;";
+      function findControlsDoc() {
+        var frames = document.querySelectorAll("#chart iframe");
+        for (var i = 0; i < frames.length; i++) {
+          try {
+            var d = frames[i].contentDocument;
+            if (d && d.querySelector(".chart-controls-bar")) return d;
+          } catch (e) { /* ignore */ }
+        }
+        return null;
+      }
+      function activeChart() {
+        try {
+          if (typeof widget.activeChart === "function") return widget.activeChart();
+          if (typeof widget.chart === "function") return widget.chart();
+        } catch (e) { /* ignore */ }
+        return null;
+      }
+      function makeButton(d, label, id, onClick) {
+        var b = d.createElement("button");
+        b.type = "button";
+        b.id = id;
+        b.setAttribute("data-tv-bottom-tool", "1");
+        b.title = label;
+        b.textContent = label;
+        b.style.cssText = BTN_STYLE;
+        b.addEventListener("click", onClick);
+        return b;
+      }
+      function inject() {
+        var d = findControlsDoc();
+        if (!d) return false;
+        var bar = d.querySelector(".chart-controls-bar");
+        if (!bar) return false;
+        if (bar.querySelector("#tv-tool-goto-date")) return true;
+        var go = makeButton(d, "前往到", "tv-tool-goto-date", function () {
+          try {
+            if (window.__showGoToDateDialog && typeof window.__showGoToDateDialog === "function") {
+              window.__showGoToDateDialog();
+              return;
+            }
+            var ch = activeChart();
+            if (ch && typeof ch.executeActionById === "function") {
+              ch.executeActionById("Chart.Dialogs.ShowGoToDate");
+            } else {
+              var any = d.querySelector("[id*='go-to-date'],[class*='goToDate'],[title*='前往到']");
+              if (any && typeof any.click === "function") any.click();
+            }
+          } catch (e) { /* ignore */ }
+        });
+        var ext = makeButton(d, "电子交易时间", "tv-tool-extended-session", function () {
+          var u = new URL(window.location.href);
+          var cur = u.searchParams.get("extended");
+          u.searchParams.set("extended", cur === "1" ? "0" : "1");
+          window.location.href = u.toString();
+        });
+        // 当前 extended 状态高亮
+        var isExt = /[?&]extended=1(&|$)/.test(window.location.search);
+        if (isExt) {
+          ext.style.color = "#2962ff";
+          ext.style.fontWeight = "600";
+        }
+        bar.appendChild(go);
+        bar.appendChild(ext);
+        return true;
+      }
+      // 多次尝试 + React 重渲染后重注入
+      var attempts = 0;
+      (function tryInject() {
+        if (!inject() && attempts < 40) {
+          attempts++;
+          setTimeout(tryInject, 500);
+        }
+      })();
+      try {
+        var mo = new MutationObserver(function () {
+          var d = findControlsDoc();
+          if (d && d.querySelector(".chart-controls-bar")) {
+            if (!d.querySelector("#tv-tool-goto-date") || !d.querySelector("#tv-tool-extended-session")) {
+              inject();
+            }
+          }
+        });
+        var host = document.querySelector("#chart iframe");
+        if (host && host.contentDocument) {
+          mo.observe(host.contentDocument.body, { childList: true, subtree: true });
+        }
+      } catch (e) { /* ignore */ }
+    })(window.tvWidget);
+    // 周期状态归一化；周期切换完全使用 TradingView 原生顶部工具栏。
+    function normInterval(r) {
+      var raw = String(r || "1D").trim();
+      if (raw === "1M" || raw === "M") return "1M";
+      var low = raw.toLowerCase();
+      if (low === "d" || low === "1d") return "1D";
+      if (low === "w" || low === "1w") return "1W";
+      if (/^\d+m$/.test(low)) return String(parseInt(low, 10));
+      if (/^\d+h$/.test(low)) return String(parseInt(low, 10) * 60);
+      return String(parseInt(raw, 10) || raw);
+    }
+
+    // 图表就绪后：初始化 Pine 编辑器、创建待添加的指标、同步顶部控件
+    widget.onChartReady(function () {
+      if (window.tvWidget !== widget) return; // 旧 widget 的回调忽略
+      var c = widget.chart();
+      // 对齐官网数据窗口：初始视口覆盖最近一个完整交易日（约 7h），
+      // 触发图表库加载更早历史，让 EMA20/微通道按当天完整 bar 计算，避免因数据窗口
+      // 不同导致指标画线与官方不一致（如通道形成位置漂移）。
+      // 周六/周日休市时跳过：此时扩窗会请求无数据区间（moomoo 返回"无效时间段"），
+      // 导致图表库加载中断；休市日保持默认视口即可。
+      try {
+        var _dayNow = new Date();
+        var _dow = _dayNow.getDay();
+        var _marketOpen = !(_dow === 0 || _dow === 6) && !(window.__tradeMarks && window.__tradeMarks.length);
+        var _dayTries = 0;
+        (function ensureFullDayWindow() {
+          if (!_marketOpen) return;
+          _dayTries++;
+          var o = window.__pineOHLCV || {};
+          var tt = o.time || [];
+          if (tt.length > 50) {
+            var lastT = tt[tt.length - 1];
+            if (isFinite(lastT)) {
+              var lastSec = lastT / 1000;
+              var fromSec = lastSec - 7 * 3600;
+              var toSec = lastSec + 3600;
+              try { if (typeof c.setVisibleRange === "function") c.setVisibleRange({ from: fromSec, to: toSec }); } catch (eVR) { /* ignore */ }
+              return;
+            }
+          }
+          if (_dayTries < 40) setTimeout(ensureFullDayWindow, 1000);
+        })();
+      } catch (eDay) { /* ignore */ }
+      // Pine 脚本画线/标签 SVG 叠加层（与官网 Pine 绘图逻辑一致）
+      try {
+        if (window.PineDrawings && typeof window.PineDrawings.init === "function") {
+          window.PineDrawings.init(widget, c);
+        }
+      } catch (ePine) { /* ignore */ }
+      if (window.__pendingJournalTrade) focusJournalTrade(window.__pendingJournalTrade);
+      if (window.__tradeMarks && window.__tradeMarks.length && window.TradeMarks) {
+        var drawTradeMarks = function () { window.TradeMarks.show(c, window.__tradeMarks); };
+        try {
+          var marksReady = c.dataReady(drawTradeMarks);
+          if (marksReady === true && !window.__tradeMarksShown) drawTradeMarks();
+          window.__tradeMarksShown = true;
+        } catch (eMarksDraw) {
+          setTimeout(drawTradeMarks, 700);
+        }
+      }
+      try {
+        if (priceAlertController && typeof priceAlertController.attach === "function") priceAlertController.attach(widget);
+      } catch (eAlertAttach) { /* ignore */ }
+      try {
+        c.onSymbolChanged().subscribe(null, function () {
+          var sym = c.symbol() || window.__chartState.symbol;
+          window.__chartState.symbol = sym;
+          persistChartLocation();
+        });
+        c.onIntervalChanged().subscribe(null, function () {
+          var res = normInterval(c.resolution() || "1D");
+          window.__chartState.interval = res;
+          persistChartLocation();
+        });
+      } catch (e) { /* ignore */ }
+      setWs("wait", "图表已就绪，等待实时推送…");
+      if (window.__backendBuildMismatch && !window.__backendBuildNoticeShown) {
+        window.__backendBuildNoticeShown = true;
+        try {
+          if (typeof widget.showNoticeDialog === "function") {
+            widget.showNoticeDialog({
+              title: "后端版本未同步",
+              body: "前端版本 " + CLIENT_BUILD + "，后端版本 " + (window.__backendBuild || "未识别") + "。请重启监听 8001 的 FastAPI 服务后刷新页面。",
+              callback: function () {}
+            });
+          }
+        } catch (eBuild) { /* ignore */ }
+      }
+      try {
+        if (window.__paperBroker && typeof window.__paperBroker.setEnabled === "function") {
+          window.__paperBroker.setEnabled(serverPaperTradingEnabled);
+          if (typeof window.__paperBroker.setReplayActive === "function") window.__paperBroker.setReplayActive(!!window.__replayActive);
+        }
+      } catch (eBroker) {}
+
+      tidyChartLayout(widget);
+      // 库会在数据加载后延迟自动添加成交量副图，多时间点重复移除
+      setTimeout(function () { removeAutoVolume(c); }, 500);
+      setTimeout(function () { removeAutoVolume(c); }, 2500);
+      // 指标监视器只修复“新添加”的指标窗格，不干涉用户之后主动折叠/隐藏。
+      window.__tvStudyWatcherDestroy = installStudyVisibilityWatcher(c, function (study) {
+        if (window.__replayActive && study && study.id) reloadReplayDataForNewStudy(c, study.id);
+      });
+      // 恢复刷新前的画线与指标。优先等主图数据就绪，避免指标已创建但窗格/数据尚未可见。
+      var restoredAfterData = false;
+      var restoreAfterData = function () {
+        if (restoredAfterData) return;
+        restoredAfterData = true;
+        setTimeout(function () { restoreLineTools(c); }, 80);
+        restoreStudies(c);
+      };
+      try {
+        var readyResult = c.dataReady(restoreAfterData);
+        if (readyResult === true) restoreAfterData();
+      } catch (eReady) {
+        setTimeout(restoreAfterData, 450);
+      }
+      // 本定制库无指标增删事件，用低频定时器同步：指标/画线/删除状态每 6 秒落盘
+      try {
+        window.__tvPersistTimer = setInterval(function () {
+          if (window.tvWidget) {
+            var cc = window.tvWidget.chart();
+            if (cc) { saveStudies(cc); saveLineTools(cc); syncLastStudy(cc); removeAutoVolume(cc); }
+          }
+        }, 6000);
+      } catch (e) { /* ignore */ }
+
+      PineEditor.init({
+        widget: widget,
+        datafeed: datafeed,
+        apiBase: apiBase,
+        replay: window.tvReplay,
+        chartEl: chartEl,
+        showToggle: false
+      });
+
+      var replayRestoreDone = false;
+      function restoreReplayAfterRebuild() {
+        if (replayRestoreDone) return;
+        replayRestoreDone = true;
+        if (!rebuildReplaySnapshot) {
+          setTimeout(finishPineRebuildCover, 120);
+          return;
+        }
+        setTimeout(function () {
+          try {
+            if (window.tvReplay && typeof window.tvReplay.restoreSnapshot === "function") {
+              window.tvReplay.restoreSnapshot(rebuildReplaySnapshot);
+            }
+          } catch (eRestore) { /* ignore */ }
+          // 给 replay.resetData() 一个短暂绘制窗口后再揭开新 Widget；旧画面在此期间保持冻结。
+          setTimeout(finishPineRebuildCover, 420);
+        }, 60);
+      }
+
+      // 若 PineEditor 要求添加自定义指标，此时库已完成 custom_indicators_getter 注册
+      var pending = window.__pinePending;
+      if (pending && pending.compiled && !pending.consumed) {
+        pending.consumed = true;
+        // 关键：必须等主序列数据就绪后再 createStudy（含服务器恢复的指标）。
+        // 数据未就绪时创建，Charting Library 的 Study Engine 只会执行最后一根 bar，
+        // Pine 画线/标签全部堆在同一根（历史逐根重放缺失）。
+        var tryAddPending = function () {
+          setTimeout(function () {
+            var chart2 = widget.chart();
+            Promise.resolve(chart2.getAllStudies()).then(function (studies) {
+              // 幂等：图表上已有同名指标（如 restoreStudies 已恢复）则不再重复添加
+              var exists = false;
+              (studies || []).forEach(function (st) {
+                if (st && String(st.name) === String(pending.compiled.title)) exists = true;
+              });
+              if (exists) {
+                PineEditor.notifyStudyAdded(null, pending.compiled.title, !!pending.restore);
+                restoreReplayAfterRebuild();
+                return;
+              }
+              // custom_indicators_getter 已在当前 widget 构造阶段注册指标；
+              // 使用 TradingView 官方 createStudy 完成自定义指标加载。
+              var r = chart2.createStudy(pending.compiled.title, false, false);
+              Promise.resolve(r).then(function (studyId) {
+                repairStudyPane(chart2, studyId);
+                // 数据就绪时创建的指标，Study Engine 可能只执行最后一根 bar；
+                // resetData() 触发引擎全量重放，Pine 画线/标签恢复逐根分布。
+                setTimeout(function () {
+                  try { if (typeof chart2.resetData === "function") chart2.resetData(); } catch (eReset) { /* ignore */ }
+                }, 400);
+                PineEditor.notifyStudyAdded(null, pending.compiled.title, !!pending.restore);
+                restoreReplayAfterRebuild();
+              }, function (err) {
+                PineEditor.notifyStudyAdded(err);
+                restoreReplayAfterRebuild();
+              });
+            }).catch(function () {
+              PineEditor.notifyStudyAdded(null, pending.compiled.title, !!pending.restore);
+              restoreReplayAfterRebuild();
+            });
+          }, 0);
+        };
+        var chart0 = widget.chart();
+        var pendingScheduled = false;
+        var schedulePendingAdd = function (delay) {
+          if (pendingScheduled) return;
+          pendingScheduled = true;
+          setTimeout(tryAddPending, delay);
+        };
+        var dataReadyOk = false;
+        try {
+          if (typeof chart0.dataReady === "function") {
+            var readyNow = chart0.dataReady(function () {
+              if (!dataReadyOk) { dataReadyOk = true; schedulePendingAdd(800); }
+            });
+            if (readyNow === true) { dataReadyOk = true; schedulePendingAdd(800); }
+          } else {
+            schedulePendingAdd(800);
+          }
+        } catch (e0) { schedulePendingAdd(800); }
+        // 兜底定时器
+        [2500, 4000, 6500].forEach(function (d) {
+          setTimeout(function () { if (!dataReadyOk) { dataReadyOk = true; schedulePendingAdd(200); } }, d);
+        });
+      } else {
+        restoreReplayAfterRebuild();
+      }
+    });
+  }
+
+  function finishPineRebuildCover() {
+    var cover = document.getElementById("pine-rebuild-cover");
+    if (!cover) return;
+    cover.style.opacity = "0";
+    setTimeout(function () {
+      try { if (cover.parentNode) cover.parentNode.removeChild(cover); } catch (e) { /* ignore */ }
+    }, 120);
+  }
+
+  function beginPineRebuildCover() {
+    // 新/变更 Pine 脚本无法动态追加 metainfo（TradingView 官方要求 custom_indicators_getter
+    // 在 Widget 构造阶段提供）。回退重建前用当前图表快照覆盖图表区域，避免用户看到
+    // 顶栏/侧栏/窗格被逐项销毁和重建的闪烁。Pine 编辑器 z-index 更高，不会被覆盖。
+    var chartEl = document.getElementById("chart");
+    if (!chartEl) return Promise.resolve();
+    var old = document.getElementById("pine-rebuild-cover");
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    var r = chartEl.getBoundingClientRect();
+    var cover = document.createElement("div");
+    cover.id = "pine-rebuild-cover";
+    cover.style.cssText = [
+      "position:fixed", "z-index:70", "pointer-events:auto", "overflow:hidden",
+      "left:" + Math.round(r.left) + "px", "top:" + Math.round(r.top) + "px",
+      "width:" + Math.max(1, Math.round(r.width)) + "px", "height:" + Math.max(1, Math.round(r.height)) + "px",
+      "background:var(--app-bg,#131722)", "background-position:center", "background-repeat:no-repeat",
+      "background-size:100% 100%", "transition:opacity .12s ease"
+    ].join(";");
+    var label = document.createElement("div");
+    label.textContent = "正在应用 Pine 指标…";
+    label.style.cssText = "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:8px 12px;border-radius:6px;background:rgba(19,23,34,.72);color:#d1d4dc;font-size:12px";
+    cover.appendChild(label);
+    document.body.appendChild(cover);
+
+    var widget = window.tvWidget;
+    if (!widget || typeof widget.takeClientScreenshot !== "function") return Promise.resolve();
+    return new Promise(function (resolve) {
+      var resolved = false;
+      var finish = function () { if (!resolved) { resolved = true; resolve(); } };
+      setTimeout(finish, 140);
+      try {
+        Promise.resolve(widget.takeClientScreenshot()).then(function (canvas) {
+          try {
+            if (canvas && typeof canvas.toDataURL === "function" && cover.parentNode) {
+              cover.style.backgroundImage = "url(" + canvas.toDataURL("image/png") + ")";
+              label.style.display = "none";
+            }
+          } catch (e0) { /* ignore */ }
+          finish();
+        }, finish);
+      } catch (e1) { finish(); }
+    });
+  }
+
+  function rebuildForPine(pending) {
+    window.__pinePending = pending || null;
+    window.__replayRebuildSnapshot = null;
+    try {
+      if (window.tvReplay && typeof window.tvReplay.isActive === "function" && window.tvReplay.isActive() && typeof window.tvReplay.snapshot === "function") {
+        window.__replayRebuildSnapshot = window.tvReplay.snapshot();
+      }
+    } catch (eSnap) { /* ignore */ }
+    Promise.resolve(beginPineRebuildCover()).then(function () { mountChart(); });
+  }
+
+  function addPineStudyWithoutRefresh(pending) {
+    if (!pending || !pending.compiled || !window.tvWidget) {
+      rebuildForPine(pending);
+      return;
+    }
+    // 当前 Widget 若已预注册“同一版代码”，直接用官方 createStudy() 添加。
+    // 这是回放状态下的首选路径：不销毁 Widget、不重建顶部/侧栏/回放控件。
+    var registered = false;
+    try {
+      registered = !!(window.PineEditor && typeof PineEditor.isRegistered === "function" && PineEditor.isRegistered(pending.compiled));
+    } catch (e0) { registered = false; }
+    if (!registered) {
+      rebuildForPine(pending);
+      return;
+    }
+
+    pending.consumed = true;
+    try {
+      var chart = window.tvWidget.chart();
+      var result = chart.createStudy(pending.compiled.title, false, false);
+      Promise.resolve(result).then(function (studyId) {
+        try { repairStudyPane(chart, studyId); } catch (e1) { /* ignore */ }
+        if (window.__replayActive && studyId) {
+          try { reloadReplayDataForNewStudy(chart, studyId); } catch (e2) { /* ignore */ }
+        }
+        PineEditor.notifyStudyAdded(null, pending.compiled.title, !!pending.restore);
+      }, function (err) {
+        // 注册表与 Charting Library 实际状态不一致时，回退一次重建，不直接报失败。
+        pending.consumed = false;
+        rebuildForPine(pending);
+      });
+    } catch (e) {
+      pending.consumed = false;
+      rebuildForPine(pending);
+    }
+  }
+
+  window.__chartApp = {
+    state: window.__chartState,
+    addPineStudy: addPineStudyWithoutRefresh,
+    rebuild: rebuildForPine
+  };
+
+  // 页面离开（刷新/关闭）前保存当前指标与画线，并兜底清除已被删除指标的恢复记录
+  window.addEventListener("pagehide", function () {
+    if (window.__tvNativeMenuDestroy) {
+      try { window.__tvNativeMenuDestroy(); } catch (e0) { /* ignore */ }
+      window.__tvNativeMenuDestroy = null;
+    }
+    if (window.__tvPersistTimer) { clearInterval(window.__tvPersistTimer); window.__tvPersistTimer = null; }
+    if (window.__paperBroker && typeof window.__paperBroker.destroy === "function") { try { window.__paperBroker.destroy(); } catch (eBroker) {} }
+    if (window.__tvStudyWatcherDestroy) { try { window.__tvStudyWatcherDestroy(); } catch (eStudy) {} window.__tvStudyWatcherDestroy = null; }
+    if (chartStateSaveTimer) { clearTimeout(chartStateSaveTimer); chartStateSaveTimer = null; }
+    if (window.tvWidget) {
+      try {
+        var c = window.tvWidget.chart();
+        if (c) {
+          // pagehide 时异步 getAllStudies Promise 不会完成；
+          // 用最后一次 saveStudies 维护的同步快照写入（指标状态刷新不丢失）
+          if (window.__pineStudiesSnapshot) {
+            try { localStorage.setItem(STUDIES_KEY, JSON.stringify(window.__pineStudiesSnapshot)); } catch (eSnap) { /* ignore */ }
+          }
+          saveStudies(c); saveLineTools(c); syncLastStudy(c);
+        }
+      } catch (e) { /* ignore */ }
+    }
+  });
+
+  // 启动时先读取服务器保存的数据源，再创建 Charting Library。
+  var pineServerReady = (window.PineEditor && typeof PineEditor.prepareServerStorage === "function")
+    ? PineEditor.prepareServerStorage(apiBase).then(loadServerPineBootstrap)
+    : loadServerPineBootstrap();
+
+  Promise.allSettled([
+    loadServerPreferences(),
+    pineServerReady,
+    fetch(apiBase + "/api/health", { headers: { "Accept": "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("health unavailable")); })
+  ]).then(function () {
+    try { mountChart(); }
+    catch (err) {
+      var el = document.getElementById("chart");
+      if (el) el.textContent = String(err && err.stack || err);
+    }
+  });
+})();
+</script>
+
+<!-- 前往到日期选择对话框（对齐官网「前往到」按钮） -->
+<div id="tv-goto-dialog" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2147483000;background:#1e222d;border:1px solid #363a45;border-radius:8px;padding:16px 18px;color:#d1d4dc;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.5);min-width:300px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div style="margin-bottom:12px;font-weight:600;font-size:14px;">前往到</div>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <input id="tv-goto-from" type="date" style="background:#131722;border:1px solid #363a45;border-radius:4px;color:#d1d4dc;padding:6px 8px;font-size:13px;color-scheme:dark;">
+    <span style="color:#787b86;">至</span>
+    <input id="tv-goto-to" type="date" style="background:#131722;border:1px solid #363a45;border-radius:4px;color:#d1d4dc;padding:6px 8px;font-size:13px;color-scheme:dark;">
+  </div>
+  <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
+    <button id="tv-goto-cancel" type="button" style="background:transparent;border:1px solid #363a45;border-radius:4px;color:#d1d4dc;padding:6px 14px;font-size:12px;cursor:pointer;">取消</button>
+    <button id="tv-goto-ok" type="button" style="background:#2962ff;border:0;border-radius:4px;color:#fff;padding:6px 14px;font-size:12px;cursor:pointer;">确定</button>
+  </div>
+</div>
+<script>
+(function () {
+  var dialog = document.getElementById("tv-goto-dialog");
+  var fromInput = document.getElementById("tv-goto-from");
+  var toInput = document.getElementById("tv-goto-to");
+  function fmtUTC(d) {
+    var y = d.getUTCFullYear(), m = String(d.getUTCMonth() + 1).padStart(2, "0"), dd = String(d.getUTCDate()).padStart(2, "0");
+    return y + "-" + m + "-" + dd;
+  }
+  window.__showGoToDateDialog = function () {
+    var now = new Date();
+    // 默认最近 7 天
+    var from = new Date(now.getTime() - 7 * 86400000);
+    fromInput.value = fmtUTC(from);
+    toInput.value = fmtUTC(now);
+    dialog.style.display = "block";
+  };
+  function hide() { dialog.style.display = "none"; }
+  document.getElementById("tv-goto-cancel").addEventListener("click", hide);
+  dialog.addEventListener("click", function (e) { if (e.target === dialog) hide(); });
+  document.getElementById("tv-goto-ok").addEventListener("click", function () {
+    try {
+      var f = fromInput.value, t = toInput.value;
+      if (!f || !t) { hide(); return; }
+      var fromSec = Date.parse(f + "T00:00:00Z") / 1000;
+      var toSec = Date.parse(t + "T23:59:59Z") / 1000;
+      if (!isFinite(fromSec) || !isFinite(toSec) || fromSec > toSec) { hide(); return; }
+      var w = window.tvWidget;
+      if (w && typeof w.chart === "function") {
+        w.chart().setVisibleRange({ from: fromSec, to: toSec });
+      }
+    } catch (e) { /* ignore */ }
+    hide();
+  });
+})();
+</script>
+
+<script>
+// ===== 账户管理器"取消"按钮拦截：修复点击取消无响应（订单卡在页面）=====
+// 库的订单列表行带 data-row-id（服务器订单 id），取消按钮 title="取消"。
+// 该混搭版库的取消按钮点击不触发 broker.cancelOrder，这里在 iframe 文档 capture 阶段拦截并转调 PaperBroker。
+(function () {
+  "use strict";
+  function hookCancel() {
+    var frames = document.querySelectorAll("#chart iframe");
+    for (var i = 0; i < frames.length; i++) {
+      var d;
+      try { d = frames[i].contentDocument; } catch (e) { continue; }
+      if (!d || d === document) continue;
+      if (d.__tvCancelHooked) continue;
+      d.__tvCancelHooked = true;
+      d.addEventListener("click", function (e) {
+        var t = e.target;
+        if (!t || typeof t.closest !== "function") return;
+        var btn = t.closest("button");
+        if (!btn) return;
+        if ((btn.getAttribute("title") || "").trim() !== "取消") return;
+        var row = btn.closest("tr[data-row-id]");
+        if (!row) return;
+        var oid = row.getAttribute("data-row-id");
+        if (!oid) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        var pb = window.__paperBroker;
+        if (pb && typeof pb.cancelOrder === "function") {
+          pb.cancelOrder(oid)
+            .then(function () { try { console.log("[TV] order cancelled", oid); } catch (e2) {} })
+            .catch(function (err) { try { console.error("[TV] cancel error", oid, err); } catch (e3) {} });
+        }
+      }, true);
+    }
+  }
+  function tryHook() { try { hookCancel(); } catch (e) { /* ignore */ } }
+  window.addEventListener("load", function () {
+    tryHook();
+    setTimeout(tryHook, 1500);
+    setTimeout(tryHook, 3000);
+    setTimeout(tryHook, 6000);
+  });
+  tryHook();
+  setInterval(tryHook, 4000);
+})();
+</script>
+
+<script>
+// ===== 账户管理器"平仓"按钮拦截：修复点击平仓无响应（持仓卡在页面）=====
+// 与取消按钮同因：混搭库的平仓按钮点击不触发 broker.closePosition。
+// 持仓行 data-row-id = position id，平仓按钮 title="平仓"；拦截后转调 PaperBroker.closePosition（不传 qty = 全平）。
+(function () {
+  "use strict";
+  function hookClose() {
+    var frames = document.querySelectorAll("#chart iframe");
+    for (var i = 0; i < frames.length; i++) {
+      var d;
+      try { d = frames[i].contentDocument; } catch (e) { continue; }
+      if (!d || d === document) continue;
+      if (d.__tvCloseHooked) continue;
+      d.__tvCloseHooked = true;
+      d.addEventListener("click", function (e) {
+        var t = e.target;
+        if (!t || typeof t.closest !== "function") return;
+        var btn = t.closest("button");
+        if (!btn) return;
+        if ((btn.getAttribute("title") || "").trim() !== "平仓") return;
+        var row = btn.closest("tr[data-row-id]");
+        if (!row) return;
+        var pid = row.getAttribute("data-row-id");
+        if (!pid) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        var pb = window.__paperBroker;
+        if (pb && typeof pb.closePosition === "function") {
+          pb.closePosition(pid)
+            .then(function () {
+              try {
+                // 混搭库对 positionUpdate 的移除处理缺失：平仓成功后手动移除该持仓行
+                if (row && typeof row.remove === "function") row.remove();
+                console.log("[TV] position closed", pid);
+              } catch (e2) {}
+            })
+            .catch(function (err) { try { console.error("[TV] close error", pid, err); } catch (e3) {} });
+        }
+      }, true);
+    }
+  }
+  function tryHook() { try { hookClose(); } catch (e) { /* ignore */ } }
+  window.addEventListener("load", function () {
+    tryHook();
+    setTimeout(tryHook, 1500);
+    setTimeout(tryHook, 3000);
+    setTimeout(tryHook, 6000);
+  });
+  tryHook();
+  setInterval(tryHook, 4000);
+})();
+</script>
+
+</body>
+</html>

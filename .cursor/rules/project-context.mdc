@@ -1,0 +1,31 @@
+---
+description: TradingView 指标库项目背景与 Pine Script v6 协作约定
+alwaysApply: true
+---
+
+# 项目背景
+
+本仓库是主项目。Pine 指标在仓库根目录；图表和日志在 `frontend/`、`backend/`。
+
+- **Pine**：`.pine` 文件，Pine Script **v6 only**（首行 `//@version=6`，禁止降级到 v5/v4）。
+- **前端** `frontend/`：`chart` 是图表页面，`journal` 是日志页面。
+- **后端** `backend/`：`market` 是行情服务，`journal` 是订单库。
+- **受众**：Price Action 向的图表分析；指标应可读、参数可配、绘图与标签克制，避免 repaint 除非文档明确说明。
+
+# 目录与命名
+
+- 一个指标通常对应一个 `.pine` 文件（如 `macd.pine`）。
+- 新建指标：文件名用英文 snake_case，脚本内 `indicator()` 标题可用中文说明用途。
+- 注释与 `input` 的 label/tooltip 可与现有文件一致，优先使用 **中文** 便于阅读。
+
+# 与 AI 协作（Cursor）
+
+- 涉及函数签名、内置变量、策略 API 时，**优先调用 `pinescript` MCP**（`pine_reference`、`pine_search`、`pine_guide`），不要凭记忆编造 API。
+- 修改或新增代码前，先读同目录已有 `.pine` 的风格（分组 input、`group`、`tooltip`、常量区与逻辑区分块）。
+- 默认 **最小改动**：只改用户请求的范围，不重构无关逻辑，不引入未要求的依赖或外部服务。
+
+# 质量底线
+
+- 编译通过 v6；避免使用已废弃的 v5 写法。
+- 说明 **确认延迟**（如 pivot 的 right bars）和是否 **重绘**，若逻辑会影响历史 bar 上的显示。
+- 不提交密钥、Webhook token 或私人账户信息。

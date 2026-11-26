@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "current_id": "seed1",
+  "last_study_id": null,
+  "last_study_title": null,
+  "scripts": [
+    {
+      "id": "seed1",
+      "name": "双均线交叉",
+      "code": "//@version=5\nindicator(\"连续微通道+ema20+K线计数\", overlay=true, max_lines_count=500, max_labels_count=500)\n\n// 参数设置\nmin_consecutive_bars = input.int(3, \"最少连续K线数量\", minval=2, maxval=10)\nmax_lines = input.int(20, \"显示线数量\", minval=1, maxval=50)\nshow_ema = input.bool(true, \"显示EMA20\")\n\n// Bar Count 参数\nsizeOption = input.string(\"Normal\", \"Label Size\", options=[\"Auto\", \"Huge\", \"Large\", \"Normal\", \"Small\", \"Tiny\"])\nc_contador = input.int(2, \"Display at every X bars\", minval=1)\nc_labelColor = input.color(color.black, \"Text Color\")\n\n// 转换label大小\nlabelSize = switch sizeOption\n    \"Huge\" => size.huge\n    \"Large\" => size.large\n    \"Small\" => size.small\n    \"Tiny\" => size.tiny\n    \"Auto\" => size.auto\n    => size.normal\n\n// 判断是否新交易日\nis_new_day() =>\n    d = dayofweek\n    na(d[1]) or d != d[1]\n\n// 追踪bar计数\nvar int count = 1\n\nif is_new_day()\n    count := 1\nelse\n    count := count + 1\n\n// 显示bar计数标签\nif count % c_contador == 0\n    label1 = label.new(bar_index, 0, text=str.tostring(count), style=label.style_none, textcolor=c_labelColor, yloc=yloc.belowbar, size=labelSize)\n\n// 计算EMA20\nema20 = ta.ema(close, 20)\n\n// 绘制EMA20\nplot(show_ema ? ema20 : na, color=color.black, title=\"EMA20\")\n\n// 判断阳线和阴线\nis_bullish = close > open\nis_bearish = close < open\n\n// 新增条件：阳线收盘价大于EMA20，阴线收盘价小于EMA20\nbullish_condition = is_bullish and close > ema20\nbearish_condition = is_bearish and close < ema20\n\n// 存储所有线的数组\nvar line[] all_lines = array.new_line()\n\n// 追踪当前序列\nvar int current_bull_count = 0\nvar float current_bull_start_low = na\nvar int current_bull_start_bar = na\nvar line current_bull_line = na\n\nvar int current_bear_count = 0\nvar float current_bear_start_high = na\nvar int current_bear_start_bar = na\nvar line current_bear_line = na\n\n// 处理连续阳线（满足条件：阳线且收盘价大于EMA20）\nif bullish_condition\n    if current_bull_count == 0\n        // 开始新的阳线序列\n        current_bull_count := 1\n        current_bull_start_low := low\n        current_bull_start_bar := bar_index\n        current_bull_line := na\n    else\n        // 继续阳线序列\n        current_bull_count += 1\n        // 更新或创建支撑线\n        if current_bull_line != na\n            line.delete(current_bull_line)\n        if current_bull_count >= min_consecutive_bars\n            current_bull_line := line.new(x1 = current_bull_start_bar, y1 = current_bull_start_low, x2 = bar_index, y2 = low, color = color.green, width = 2, extend = extend.none, style = line.style_solid)\nelse\n    // 阳线序列结束\n    if current_bull_count >= min_consecutive_bars and current_bull_line != na\n        array.push(all_lines, current_bull_line)\n        // 限制数组大小\n        if array.size(all_lines) > max_lines\n            old_line = array.shift(all_lines)\n            if old_line != na\n                line.delete(old_line)\n    current_bull_count := 0\n    current_bull_start_low := na\n    current_bull_start_bar := na\n    current_bull_line := na\n\n// 处理连续阴线（满足条件：阴线且收盘价小于EMA20）\nif bearish_condition\n    if current_bear_count == 0\n        // 开始新的阴线序列\n        current_bear_count := 1\n        current_bear_start_high := high\n        current_bear_start_bar := bar_index\n        current_bear_line := na\n    else\n        // 继续阴线序列\n        current_bear_count += 1\n        // 更新或创建阻力线\n        if current_bear_line != na\n            line.delete(current_bear_line)\n        if current_bear_count >= min_consecutive_bars\n            current_bear_line := line.new(x1 = current_bear_start_bar, y1 = current_bear_start_high, x2 = bar_index, y2 = high, color = color.red, width = 2, extend = extend.none, style = line.style_solid)\nelse\n    // 阴线序列结束\n    if current_bear_count >= min_consecutive_bars and current_bear_line != na\n        array.push(all_lines, current_bear_line)\n        // 限制数组大小\n        if array.size(all_lines) > max_lines\n            old_line = array.shift(all_lines)\n            if old_line != na\n                line.delete(old_line)\n    current_bear_count := 0\n    current_bear_start_high := na\n    current_bear_start_bar := na\n    current_bear_line := na",
+      "createdAt": 1790270665299,
+      "updatedAt": 1790415969067
+    },
+    {
+      "id": "seed2",
+      "name": "RSI 相对强弱",
+      "code": "//@version=5\nindicator(\"RSI 相对强弱\", shorttitle=\"RSI\", overlay=false)\nlen = input.int(14, \"RSI 周期\")\nsrc = input.source(close, \"数据源\")\nrsi = ta.rsi(src, len)\nplot(rsi, \"RSI\", color=color.new(color.purple, 0))\nhline(70, \"超买\", color=color.new(color.red, 50))\nhline(30, \"超卖\", color=color.new(color.green, 50))",
+      "createdAt": 1790270664299,
+      "updatedAt": 1790270664299
+    },
+    {
+      "id": "seed3",
+      "name": "MACD 指标",
+      "code": "//@version=5\nindicator(\"MACD\", shorttitle=\"MACD\", overlay=false)\nfastLen = input.int(12, \"快线 EMA\")\nslowLen = input.int(26, \"慢线 EMA\")\nsigLen = input.int(9, \"信号线\")\n[macdLine, signalLine, hist] = ta.macd(close, fastLen, slowLen, sigLen)\nplot(macdLine, \"MACD\", color=color.new(color.blue, 0))\nplot(signalLine, \"信号\", color=color.new(color.orange, 0))\nplot(hist, \"柱\", style=plot.style_histogram, color=color.new(color.gray, 20))",
+      "createdAt": 1790270663299,
+      "updatedAt": 1790270663299
+    },
+    {
+      "id": "seed4",
+      "name": "双均线策略",
+      "code": "//@version=5\nstrategy(\"双均线策略\", shorttitle=\"SMA Strat\", overlay=true, initial_capital=100000, commission_value=0.05, commission_type=strategy.commission.percent, default_qty_type=strategy.fixed, default_qty_value=100)\nfastLen = input.int(9, \"快线周期\")\nslowLen = input.int(21, \"慢线周期\")\nfast = ta.sma(close, fastLen)\nslow = ta.sma(close, slowLen)\nlongCond = ta.crossover(fast, slow)\nshortCond = ta.crossunder(fast, slow)\nif longCond\n    strategy.entry(\"long\", strategy.long)\nif shortCond\n    strategy.close(\"long\")",
+      "createdAt": 1790270662299,
+      "updatedAt": 1790270662299
+    }
+  ],
+  "updated_at": 1795678939110
+}

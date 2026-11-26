@@ -1,0 +1,149 @@
+<!DOCTYPE HTML>
+<html>
+	<head>
+
+		<!-- 页面标题 -->
+		<title>TradingView Trading Platform demo</title>
+
+		<!-- 修复iOS Safari缩放bug的meta标签 -->
+		<!-- Fix for iOS Safari zooming bug -->
+		<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,minimum-scale=1.0">
+
+		<!-- 引入TradingView图表库的核心JavaScript文件 -->
+		<script type="text/javascript" src="charting_library/charting_library.standalone.js"></script>
+		<!-- 引入UDF数据源适配器 -->
+		<script type="text/javascript" src="datafeeds/udf/dist/bundle.js"></script>
+		<!-- 引入经纪商示例模块 -->
+		<script type="text/javascript" src="broker-sample/dist/bundle.js"></script>
+
+		<script type="text/javascript">
+
+			/**
+			 * 从URL查询参数中获取指定参数的值
+			 * @param {string} name - 要获取的参数名
+			 * @returns {string} 参数值，如果不存在则返回空字符串
+			 */
+			function getParameterByName(name) {
+				// 转义正则表达式特殊字符
+				name = name.replace(/[\[]/, "\\[").replace(/[\]]/, "\\]");
+				// 创建匹配查询参数的正则表达式
+				var regex = new RegExp("[\\?&]" + name + "=([^&#]*)"),
+						results = regex.exec(location.search);
+				// 返回解码后的参数值或空字符串
+				return results === null ? "" : decodeURIComponent(results[1].replace(/\+/g, " "));
+			}
+
+			/**
+			 * 页面加载完成后初始化TradingView图表组件
+			 */
+			function initOnReady() {
+				// 默认数据源URL
+				var datafeedUrl = "https://demo-feed-data.tradingview.com";
+				// 从URL参数获取自定义数据源URL
+				var customDataUrl = getParameterByName('dataUrl');
+				if (customDataUrl !== "") {
+					// 确保URL以https://开头
+					datafeedUrl = customDataUrl.startsWith('https://') ? customDataUrl : `https://${customDataUrl}`;
+				}
+				// 创建UDF兼容的数据源实例
+				var datafeed = new Datafeeds.UDFCompatibleDatafeed(datafeedUrl, undefined, {
+					maxResponseLength: 1000,    // 最大响应长度限制
+					expectedOrder: 'latestFirst', // 数据排序方式：最新的在前
+				});
+				// 创建TradingView图表组件实例并赋值给全局变量
+				var widget = window.tvWidget = new TradingView.widget({
+					// debug: true, // 取消注释此行可在控制台查看库错误和警告信息
+					fullscreen: true,           // 启用全屏模式
+					symbol: 'AAPL',             // 默认交易品种：苹果股票
+					interval: '1D',             // 默认时间周期：1天
+					container: "tv_chart_container", // 图表容器ID
+					// BEWARE: 数据源URL末尾不要有斜杠
+					datafeed: datafeed,         // 设置数据源
+					library_path: "charting_library/", // 图表库路径
+					// 获取语言参数，默认为中文
+					locale: getParameterByName('lang') || "zh",
+					
+
+
+				// 禁用的功能列表
+				disabled_features: ["use_localstorage_for_settings"], // 禁用本地存储设置
+				// 启用的功能列表
+				enabled_features: ["study_templates", 'dom_widget'], // 启用技术指标模板和DOM窗口
+				// 图表保存/加载服务URL
+				charts_storage_url: 'https://saveload.tradingview.com',
+				// 图表存储API版本
+				charts_storage_api_version: "1.1",
+				// 客户端ID标识
+				client_id: 'trading_platform_demo',
+				// 用户ID（演示用公共用户）
+				user_id: 'public_user',
+				// 主题设置，从URL参数获取或使用默认值
+				theme: getParameterByName('theme'),
+
+				// 底部工具栏配置
+				widgetbar: {
+					details: true,      // 显示详细信息面板
+					news: true,         // 显示新闻面板
+					watchlist: true,    // 显示观察列表
+					datawindow: true,   // 显示数据窗口
+					// 观察列表默认设置
+					watchlist_settings: {
+						// 默认显示的股票代码
+						default_symbols: ["MSFT", "IBM", "AAPL"]
+					}
+				},
+
+
+				// RSS新闻源配置
+				rss_news_feed: {
+					// 默认新闻源配置
+					"default": [ {
+						// 新闻API URL模板，{SYMBOL}会被替换为当前交易品种
+						url: "https://demo-feed-data.tradingview.com/news?symbol={SYMBOL}",
+						// 新闻源名称
+						name: "Yahoo Finance"
+					} ]
+				},
+
+				// 经纪商工厂函数，创建经纪商演示实例
+				broker_factory: function(host) { return new Brokers.BrokerDemo(host, datafeed); },
+				// 经纪商配置
+				broker_config: {
+					// 功能标志配置
+					configFlags: {
+						supportNativeReversePosition: true,  // 支持反向持仓
+						supportClosePosition: true,          // 支持平仓
+						supportPLUpdate: true,               // 支持盈亏更新
+						supportLevel2Data: false,            // 不支持Level2数据
+						showQuantityInsteadOfAmount: true,   // 显示数量而非金额
+						supportEditAmount: true,             // 支持编辑数量
+						supportOrderBrackets: true,          // 支持订单括号
+						supportMarketBrackets: true,         // 支持市价括号
+						supportPositionBrackets: true,       // 支持持仓括号
+						supportOrdersHistory: false,         // 不支持订单历史
+					},
+					// 订单有效期选项
+					durations: [
+						{ name: 'DAY', value: 'DAY' },    // 当日有效
+						{ name: 'GTC', value: 'GTC' },    // 取消前有效
+					],
+				},
+			});
+			};
+
+			/**
+			 * 监听DOM内容加载完成事件，触发图表初始化
+			 * DOMContentLoaded事件在HTML文档完全加载和解析完成后触发
+			 */
+			window.addEventListener('DOMContentLoaded', initOnReady, false);
+		</script>
+
+	</head>
+
+	<!-- 页面主体内容 -->
+	<body style="margin:0px;">
+		<!-- 图表容器，TradingView组件将在此处渲染 -->
+		<div id="tv_chart_container"></div>
+	</body>
+
+</html>

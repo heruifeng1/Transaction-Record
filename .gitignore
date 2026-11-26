@@ -1,0 +1,12 @@
+node_modules/
+.next/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+backend/journal/data/*.db
+backend/journal/data/*.db-*
+backend/journal/data/*.db-journal
+.env
+*.tsbuildinfo
+*.tmp.*

@@ -1,0 +1,293 @@
+// © MACD Smoothness Test v8 - 接雨水平滑度
+
+//@version=6
+indicator("MACD 快线平滑度测试 v8", overlay = false, max_labels_count = 500, max_lines_count = 500)
+
+// ============================================================
+// 输入参数
+// ============================================================
+
+// --- MACD 参数 ---
+fastLen   = input.int(5,  "快线 EMA 长度", minval = 1)
+slowLen   = input.int(13, "慢线 EMA 长度", minval = 1)
+signalLen = input.int(5,  "信号线 EMA 长度", minval = 1)
+
+// --- 接雨水平滑度参数 ---
+grpHistScore = "Hist 平滑度"
+rainSmoothMin = input.float(0.1, "雨水比例满分阈值", minval = 0.0, maxval = 0.5, step = 0.05, group = grpHistScore,
+     tooltip = "rain_ratio 低于此值视为满分100。\n抛物线趋势雨水≈0，起伏大则雨水多。建议 0.05~0.2")
+
+// --- 模式1额外条件 ---
+grpPattern = "模式1条件"
+minPeakRatio = input.float(0.4, "死叉/波峰比值下限 (A/B)", minval = 0.05, maxval = 1.0, step = 0.05, group = grpPattern,
+     tooltip = "死叉点MACD值(A) / 前一零上波峰值(B) 的比值，低于此值不触发模式1。\n值越大要求死叉离峰越近。建议 0.3~0.6")
+minCrossAngle = input.float(45.0, "快线最小下穿角度 (°)", minval = 5.0, maxval = 85.0, step = 5.0, group = grpPattern,
+     tooltip = "快线下穿时的顺时针角度(从水平线量起)。\n0°=水平, 90°=垂直下跌。\n低于此角度不触发模式1。\n角度越大说明快线下跌越陡。建议 30~60°")
+// --- 预死叉预警参数 ---
+grpPreDeath = "预死叉预警"
+preDeathDecay = input.float(0.50, "hist剩余比例阈值", minval = 0.05, maxval = 0.8, step = 0.05, group = grpPreDeath,
+     tooltip = "当前hist / hist峰值 的比例。\n例如0.50: hist从峰值衰减到只剩50%时发预警。\n值越大越早预警(衰减不多就报)，值越小越晚(要衰减很多才报)。\n建议 0.3~0.6")
+maxBarsToZero = input.float(1.5, "收敛速度: 预计穿零bar数上限", minval = 0.1, maxval = 5.0, step = 0.1, group = grpPreDeath,
+     tooltip = "按当前hist缩小速度，预计不超过此bar数就穿零时发出预警。\n值越小要求收敛越急迫。建议 1.0~2.0")
+preDeathMinScore = input.float(70.0, "最低平滑度评分", minval = 0, maxval = 100, step = 5, group = grpPreDeath,
+     tooltip = "平滑度评分低于此值时不发出预死叉预警。建议 50~80")
+preDeathRequireTurnDown = input.bool(true, "要求快线已拐头向下", group = grpPreDeath,
+     tooltip = "开启时，快线必须已经拐头向下才发预警。\n关闭则只看hist衰减/收敛速度，更早但可能有误报")
+
+// --- 死叉判定参数 ---
+maxHistDecay = input.float(0.10, "死叉: hist剩余比例阈值", minval = 0.01, maxval = 0.5, step = 0.01, group = grpPattern,
+     tooltip = "当前hist / hist峰值 的比例。\n例如0.10: hist从峰值衰减到只剩10%时触发死叉。\n值越大越早触发，值越小要衰减越多才触发。\n建议 0.05~0.15")
+
+// --- 显示控制 ---
+grpDisplay = "显示控制"
+showHist           = input.bool(false, "显示直方图", group = grpDisplay)
+smoothHighlightMin = input.float(70.0, "平滑高亮最低评分", minval = 0, maxval = 100, step = 5, group = grpDisplay,
+     tooltip = "接雨水评分 >= 此值时，MACD 快线用亮蓝色高亮显示")
+showAngleLines     = input.bool(true, "显示下穿角度辅助线", group = grpDisplay,
+     tooltip = "在每个零上死叉处画出快线下降方向和水平参考线，直观展示下穿角度")
+angleLineLen       = input.int(5, "角度辅助线长度(K线数)", minval = 2, maxval = 15, group = grpDisplay)
+
+// ============================================================
+// 自定义 MACD 计算
+// ============================================================
+
+src = hl2
+fastEma    = ta.ema(src, fastLen)
+slowEma    = ta.ema(src, slowLen)
+macdLine   = fastEma - slowEma
+signalLine = ta.ema(macdLine, signalLen)
+hist       = macdLine - signalLine
+
+// ============================================================
+// Hist 追踪 + 接雨水平滑度
+// 生长初期: 0轴穿越 → hist峰值，收集 hist 值
+// 生长末期: hist峰值 → 死叉，此阶段不参与计算
+// ============================================================
+
+var int   barsAboveZero   = 0
+var float peakMacd        = 0.0
+var float prevSegmentPeak = na      // 前一个零上段的波峰值 (B)
+var int   deathCrossCount = 0       // 零上区间内的死叉计数
+var float peakHist        = 0.0    // 零上区间内直方图峰值
+var bool  histPastPeak    = false  // 是否已过 hist 峰值
+var float[] histArr    = array.new_float(100)
+
+isAboveZero = macdLine > 0
+
+if isAboveZero
+    barsAboveZero += 1
+
+    if macdLine > peakMacd
+        peakMacd := macdLine
+
+    if hist > peakHist
+        peakHist    := hist
+        histPastPeak := false
+    else if hist < peakHist and barsAboveZero > 2
+        histPastPeak := true
+
+    // 仅生长初期(0轴→峰值)收集 hist，峰值→死叉不收集
+    if not histPastPeak and barsAboveZero > 1
+        array.push(histArr, hist)
+else
+    if barsAboveZero > 0 and peakMacd > 0
+        prevSegmentPeak := peakMacd
+    barsAboveZero   := 0
+    peakMacd        := 0.0
+    deathCrossCount := 0
+    peakHist        := 0.0
+    histPastPeak    := false
+    array.clear(histArr)
+
+// 接雨水算法: trapped[i] = max(0, min(max_left[i], max_right[i]) - h[i])
+n = array.size(histArr)
+rainRatio   = 0.0
+rainVolume  = 0.0
+totalVolume = 0.0
+if n > 0
+    _total = 0.0
+    for i = 0 to n - 1
+        _total += array.get(histArr, i)
+    totalVolume := _total
+
+    _rain = 0.0
+    if _total > 0
+        _maxLeft = 0.0
+        for i = 0 to n - 1
+            h = array.get(histArr, i)
+            _maxLeft := math.max(_maxLeft, h)
+            _maxRight = 0.0
+            for j = i to n - 1
+                _maxRight := math.max(_maxRight, array.get(histArr, j))
+            trapped = math.max(0.0, math.min(_maxLeft, _maxRight) - h)
+            _rain += trapped
+        rainVolume := _rain
+        rainRatio := _rain / _total
+    else
+        rainRatio := 0.0
+
+smoothnessScore = n >= 1 ? (rainRatio < rainSmoothMin ? 100.0 : math.max(0.0, math.min(100.0, 100.0 * (1.0 - rainRatio)))) : na
+
+displayScore = isAboveZero and n >= 1 ? smoothnessScore : na
+
+// ============================================================
+// 死叉检测 - 累计衰减比 + crossunder
+// ============================================================
+
+histSpeed      = nz(hist[1]) - hist
+estBarsToZero  = histSpeed > 0 and hist > 0 ? hist / histSpeed : na
+histDecayRatio = peakHist > 0 and hist > 0 ? hist / peakHist : na
+speedTrigger   = not na(estBarsToZero) and estBarsToZero <= maxBarsToZero
+decayTrigger   = not na(histDecayRatio) and histDecayRatio <= maxHistDecay
+
+// 预死叉预警（盯盘信号，比死叉更早触发）
+var bool preDeathWarned = false
+if not isAboveZero
+    preDeathWarned := false
+
+preDeathDecayTrigger = not na(histDecayRatio) and histDecayRatio <= preDeathDecay
+macdDown = macdLine < nz(macdLine[1])
+turnDownOk = preDeathRequireTurnDown ? macdDown : true
+
+isPreDeathWarning = isAboveZero and hist > 0 and histSpeed > 0
+     and turnDownOk
+     and (preDeathDecayTrigger or speedTrigger) and not preDeathWarned
+
+if isPreDeathWarning
+    preDeathWarned := true
+
+// 死叉判定
+deathCross = ta.crossunder(macdLine, signalLine)
+crossunderTrigger = deathCross and macdLine > 0 and signalLine > 0
+
+var bool deathTriggered = false
+if not isAboveZero
+    deathTriggered := false
+
+macdTurningDown = macdLine < nz(macdLine[1])
+
+// 死叉基础条件（不含评分门槛）
+deathCrossAboveZero = isAboveZero and macdTurningDown
+     and (decayTrigger or crossunderTrigger)
+     and deathCrossCount == 0 and not deathTriggered
+
+if deathCrossAboveZero
+    deathTriggered := true
+    deathCrossCount += 1
+
+isFirstDeathCross = deathCrossAboveZero and deathCrossCount == 1
+
+// ============================================================
+// 绘图 - MACD 主图
+// ============================================================
+
+isSmooth  = not na(smoothnessScore) and smoothnessScore >= smoothHighlightMin
+macdColor = isSmooth ? color.new(#00E5FF, 0) : color.new(#2962FF, 0)
+plot(macdLine,   "MACD",   macdColor, linewidth = 2)
+plot(signalLine, "Signal", color.new(#FF6D00, 0), linewidth = 1)
+
+histColor = hist >= 0 ? (hist >= nz(hist[1]) ? #26A69A : #B2DFDB) : (hist <= nz(hist[1]) ? #EF5350 : #FFCDD2)
+plot(showHist ? hist : na, "Histogram", color = histColor, style = plot.style_columns)
+
+hline(0, "零轴", color = color.white, linestyle = hline.style_solid)
+
+
+// ============================================================
+// 预死叉预警标记
+// ============================================================
+
+plotshape(isPreDeathWarning, "预死叉预警", shape.circle, location.top,
+     color.new(#FF9800, 0), size = size.tiny)
+
+if isPreDeathWarning
+    preWarnLabel = "⚠ 预死叉 ⚠" +
+         "\nhist衰减至峰值" + str.tostring(histDecayRatio * 100, "#.0") + "%" +
+         "\nhist: " + str.tostring(hist, "#.000000") +
+         "\nhist峰值: " + str.tostring(peakHist, "#.000000") +
+         "\n收敛速度: " + str.tostring(histSpeed, "#.000000") +
+         "\n评分: " + str.tostring(smoothnessScore, "#.0")
+    label.new(bar_index, macdLine + nz(peakMacd, macdLine) * 0.15, preWarnLabel,
+         style = label.style_label_down, color = color.new(#FF9800, 0),
+         textcolor = color.white, size = size.tiny)
+
+// ============================================================
+// 模式1判定
+// ============================================================
+
+// 快线下穿角度计算
+// 顺时针方向: 从水平线到快线下降方向的角度
+// 0° = 水平(没跌), 90° = 垂直下跌
+slopeMacd   = macdLine - nz(macdLine[1])
+crossAngle  = math.atan(math.abs(slopeMacd)) * 180.0 / math.pi
+
+// 角度可视化：快线下降方向 + 水平参考线
+if deathCrossAboveZero and showAngleLines
+    startY = macdLine
+    macdEndY = startY + slopeMacd * angleLineLen
+    // 快线方向（下降）
+    line.new(bar_index, startY, bar_index + angleLineLen, macdEndY,
+         color = color.new(#00E5FF, 30), width = 2, style = line.style_dashed)
+    // 水平参考线
+    line.new(bar_index, startY, bar_index + angleLineLen, startY,
+         color = color.new(#FFFFFF, 60), width = 1, style = line.style_dotted)
+    midX   = bar_index + math.round(angleLineLen / 2.0)
+    midY   = startY + slopeMacd * math.round(angleLineLen / 2.0)
+    label.new(midX, (startY + midY) / 2.0,
+         str.tostring(crossAngle, "#.0") + "°",
+         style = label.style_none, textcolor = color.white, size = size.large)
+
+// 模式1判定
+peakRatio   = not na(prevSegmentPeak) and prevSegmentPeak > 0 ? macdLine / prevSegmentPeak : na
+hasPrevPeak = not na(peakRatio)
+
+scoreOk   = not na(smoothnessScore) and smoothnessScore >= smoothHighlightMin
+ratioOk   = hasPrevPeak and peakRatio >= minPeakRatio
+angleOk   = crossAngle >= minCrossAngle
+
+isPattern1 = isFirstDeathCross and scoreOk and ratioOk and angleOk
+
+plotshape(isPattern1, "模式1", shape.diamond, location.top,
+     color.new(#FFD600, 0), size = size.small)
+
+labelYOffset = nz(peakMacd, macdLine) * 0.3
+ccc;/..byyu7ukljlki;o''pl';
+// 每个死叉点都显示 label（模式1成功或失败原因）
+if isFirstDeathCross
+    triggers = (decayTrigger ? "衰减 " : "") + (crossunderTrigger ? "穿越 " : "")
+
+    failReasons = ""
+    if not scoreOk 
+        failReasons += "\n✘ 评分不足: " + str.tostring(nz(smoothnessScore, 0), "#.0") + " < " + str.tostring(smoothHighlightMin, "#.0")
+    if not ratioOk。。/x d
+        failReasons += "\n✘ A/B比值不足: " + str.tostring(nz(peakRatio, 0), "#.00") + " < " + str.tostring(minPeakRatio, "#.00")
+    if not angleOk
+        failReasons += "\n✘ 角度不足: " + str.tostring(crossAngle, "#.0") + "° < " + str.tostring(minCrossAngle, "#.0") + "°"
+
+    headerText = isPattern1 ? "★ 模式1 ★" : "✘ 死叉(未达模式1) ✘"
+    labelColor = isPattern1 ? color.new(#FFD600, 0) : color.new(#FF5252, 0)
+    textColor  = isPattern1 ? color.black : color.white
+
+    labelText = headerText +
+         "\n触发: " + triggers +
+         failReasons +
+         "\n评分: " + str.tostring(nz(smoothnessScore, 0), "#.0") +
+         "\n  = 100×(1 - rain_ratio)" +
+         "\nrain_ratio: " + str.tostring(nz(rainRatio, 0), "#.0000") +
+         "\n  = rain_volume / total_volume" +
+         "\n  rain_volume=" + str.tostring(nz(rainVolume, 0), "#.0000") +
+         ", total_volume=" + str.tostring(nz(totalVolume, 0), "#.0000") +
+         "\n  数据=生长初期(0轴→峰值) hist 序列" +
+         "\n  接雨水: trapped[i]=min(max_left,max_right)-h[i]" +
+         "\n下穿角度: " + str.tostring(crossAngle, "#.0") + "°" +
+         "\nA/B比值: " + str.tostring(nz(peakRatio, 0), "#.00") +
+         "\nhist: " + str.tostring(hist, "#.000000") +
+         "\nhist峰值: " + str.tostring(peakHist, "#.000000") +
+         "\n零上K线: " + str.tostring(barsAboveZero) +
+         "\nmacdLine: " + str.tostring(macdLine, "#.000000") +
+         "\nsignalLine: " + str.tostring(signalLine, "#.000000") +
+         "\nprevSegmentPeak(B): " + str.tostring(nz(prevSegmentPeak), "#.000000")
+    label.new(bar_index, macdLine + labelYOffset, labelText,
+         style = label.style_label_down, color = labelColor,
+         textcolor = textColor, size = size.small)
+
+

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pinescript": {
+      "command": "node",
+      "args": ["${userHome}/learn/pine-mcp/dist/index.js"]
+    }
+  }
+}
