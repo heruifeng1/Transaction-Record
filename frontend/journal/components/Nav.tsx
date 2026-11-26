@@ -8,12 +8,14 @@ export default function Nav() {
   const journal = pathname === "/";
   const chart = pathname.startsWith("/chart");
   const dict = pathname.startsWith("/dictionary");
+  const study = pathname.startsWith("/study");
   return (
     <header className="nav">
       <span className="brand">交易日志</span>
       <Link href="/" className={journal ? "active" : undefined}>日志</Link>
       <Link href="/chart" className={chart ? "active" : undefined}>图表</Link>
       <Link href="/dictionary" className={dict ? "active" : undefined}>字典维护</Link>
+      <Link href="/study" className={study ? "active" : undefined}>学习资料</Link>
     </header>
   );
 }
