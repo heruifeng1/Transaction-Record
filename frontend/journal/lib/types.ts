@@ -2,6 +2,7 @@ export type Side = "long" | "short";
 export type OrderRole = "open" | "add";
 export type TradeStyle = "scalp" | "swing";
 export type TrendAlignment = "with_trend" | "counter_trend";
+export type ReviewGrade = "a_plus" | "red_flag" | "skip_be";
 
 /** 一笔 NinjaTrader 成交网格行，加上手填字段和加仓关系。 */
 export interface Order {
@@ -36,6 +37,8 @@ export interface Order {
   tradeStyle: TradeStyle;
   trendAlignment: TrendAlignment | null;
   reviewed: boolean;
+  reviewGrade: ReviewGrade | null;
+  screenshots: string[];
   customFields: Record<string, string[]>;
   positionId: string;
   linkedOrderId: string | null;

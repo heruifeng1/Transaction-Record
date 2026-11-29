@@ -265,6 +265,80 @@
     if (data.type === "journal:panel-visible") {
       setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 50);
     }
+    if (data.type === "journal:capture-screenshot") {
+      var reqId = data.requestId || "";
+      function replyScreenshot(payload) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(
+              Object.assign({ type: "journal:screenshot-result", requestId: reqId }, payload),
+              window.location.origin
+            );
+          }
+        } catch (eReply) { /* ignore */ }
+      }
+      function captureFallbackCanvases() {
+        var canvases = [];
+        document.querySelectorAll("#chart canvas").forEach(function (c) { canvases.push(c); });
+        document.querySelectorAll("#chart iframe").forEach(function (frm) {
+          try {
+            var doc = frm.contentDocument;
+            if (doc) doc.querySelectorAll("canvas").forEach(function (c) { canvases.push(c); });
+          } catch (eFrm) { /* ignore cross-origin */ }
+        });
+        if (!canvases.length) {
+          replyScreenshot({ error: "图表尚未渲染出画布" });
+          return;
+        }
+        var maxW = 0, maxH = 0;
+        canvases.forEach(function (c) {
+          var r = c.getBoundingClientRect();
+          if (r.width > maxW) maxW = Math.round(r.width * (window.devicePixelRatio || 1));
+          if (r.height > maxH) maxH = Math.round(r.height * (window.devicePixelRatio || 1));
+          if (c.width > maxW) maxW = c.width;
+          if (c.height > maxH) maxH = c.height;
+        });
+        var chartEl = document.getElementById("chart");
+        var chartRect = chartEl ? chartEl.getBoundingClientRect() : { left: 0, top: 0, width: maxW, height: maxH };
+        var dpr = window.devicePixelRatio || 1;
+        var outW = Math.max(1, Math.round((chartRect.width || maxW) * dpr));
+        var outH = Math.max(1, Math.round((chartRect.height || maxH) * dpr));
+        var out = document.createElement("canvas");
+        out.width = outW;
+        out.height = outH;
+        var ctx = out.getContext("2d");
+        ctx.fillStyle = getComputedStyle(document.body).backgroundColor || "#131722";
+        ctx.fillRect(0, 0, outW, outH);
+        canvases.forEach(function (c) {
+          try {
+            if (!c.width || !c.height) return;
+            var r = c.getBoundingClientRect();
+            var x = Math.round((r.left - chartRect.left) * dpr);
+            var y = Math.round((r.top - chartRect.top) * dpr);
+            var w = Math.round((r.width || c.width) * dpr);
+            var h = Math.round((r.height || c.height) * dpr);
+            ctx.drawImage(c, x, y, w, h);
+          } catch (eDraw) { /* ignore */ }
+        });
+        replyScreenshot({ dataUrl: out.toDataURL("image/png") });
+      }
+      var widget = window.tvWidget;
+      if (widget && typeof widget.takeClientScreenshot === "function") {
+        Promise.resolve(widget.takeClientScreenshot())
+          .then(function (canvas) {
+            if (canvas && typeof canvas.toDataURL === "function") {
+              replyScreenshot({ dataUrl: canvas.toDataURL("image/png") });
+            } else {
+              captureFallbackCanvases();
+            }
+          })
+          .catch(function () {
+            captureFallbackCanvases();
+          });
+      } else {
+        captureFallbackCanvases();
+      }
+    }
   });
   function enforceCleanPublicUrl() {
     try {

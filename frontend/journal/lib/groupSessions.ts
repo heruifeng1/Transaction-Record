@@ -1,4 +1,4 @@
-import type { Order } from "./types";
+import type { Order, ReviewGrade, Side, TradeStyle, TrendAlignment } from "./types";
 
 export interface SessionOrderRow {
   order: Order;
@@ -252,4 +252,239 @@ export function groupOrdersIntoSessions(orders: Order[], gapHours = 2): TradingS
 
   // 默认最新时段在前，便于优先复盘最近交易
   return sessions.reverse();
+}
+
+export type ReviewPnlSort = "profit_desc" | "loss_desc";
+
+/**
+ * 在复盘模式下跨时段统一按单笔盈亏排序，便于优先复盘盈利最多或亏损最多的成交。
+ */
+export function sortOrdersByPnl(orders: Order[], sort: ReviewPnlSort): SessionOrderRow[] {
+  if (orders.length === 0) return [];
+
+  const chronological = [...orders].sort((a, b) => {
+    const byEntry = a.entryTime.localeCompare(b.entryTime);
+    if (byEntry !== 0) return byEntry;
+    const byExit = a.exitTime.localeCompare(b.exitTime);
+    if (byExit !== 0) return byExit;
+    return a.tradeNumber.localeCompare(b.tradeNumber, undefined, { numeric: true });
+  });
+
+  const posStats = new Map<string, { count: number; profit: number }>();
+  const legIndexById = new Map<string, number>();
+  for (const order of chronological) {
+    const stat = posStats.get(order.positionId);
+    if (stat) {
+      stat.count += 1;
+      stat.profit += order.profit ?? 0;
+      legIndexById.set(order.id, stat.count);
+    } else {
+      posStats.set(order.positionId, { count: 1, profit: order.profit ?? 0 });
+      legIndexById.set(order.id, 1);
+    }
+  }
+
+  const sorted = [...orders].sort((a, b) => {
+    if (a.profit != null || b.profit != null) {
+      if (a.profit == null) return 1;
+      if (b.profit == null) return -1;
+      const diff = sort === "profit_desc" ? b.profit - a.profit : a.profit - b.profit;
+      if (diff !== 0) return diff;
+    }
+    const byEntry = b.entryTime.localeCompare(a.entryTime);
+    if (byEntry !== 0) return byEntry;
+    return b.tradeNumber.localeCompare(a.tradeNumber, undefined, { numeric: true });
+  });
+
+  return sorted.map((order, idx) => {
+    const stat = posStats.get(order.positionId)!;
+    return {
+      order,
+      isPositionStart: true,
+      isMultiLeg: stat.count > 1,
+      positionLegIndex: legIndexById.get(order.id) ?? 1,
+      positionLegCount: stat.count,
+      positionProfit: Math.round(stat.profit * 100) / 100,
+      positionStripe: (idx % 2) as 0 | 1,
+    };
+  });
+}
+
+export interface PositionSummaryRow {
+  positionId: string;
+  primaryOrder: Order;
+  legs: Order[];
+  legCount: number;
+  symbol: string;
+  account: string;
+  side: Side;
+  totalQuantity: number | null;
+  avgEntryPrice: number | null;
+  avgExitPrice: number | null;
+  entryTime: string;
+  exitTime: string;
+  totalProfit: number | null;
+  maxMae: number | null;
+  maxMfe: number | null;
+  tradeStyle: TradeStyle;
+  trendAlignment: TrendAlignment | null;
+  reviewed: boolean;
+  reviewGrade: ReviewGrade | null;
+  background: string;
+  description: string;
+  improvement: string;
+  customFields: Record<string, string[]>;
+  screenshots: string[];
+}
+
+function mergeCustomFieldDicts(legs: Order[]): Record<string, string[]> {
+  const out: Record<string, Set<string>> = {};
+  for (const leg of legs) {
+    for (const [groupId, tags] of Object.entries(leg.customFields ?? {})) {
+      if (!tags?.length) continue;
+      const set = out[groupId] ?? new Set<string>();
+      for (const t of tags) set.add(t);
+      out[groupId] = set;
+    }
+  }
+  const normalized: Record<string, string[]> = {};
+  for (const [groupId, set] of Object.entries(out)) {
+    const items = [...set];
+    if (items.length > 0) normalized[groupId] = items;
+  }
+  return normalized;
+}
+
+function weightedAverage(legs: Order[], picker: (leg: Order) => number | null): number | null {
+  let weightSum = 0;
+  let weighted = 0;
+  let rawSum = 0;
+  let rawCount = 0;
+  for (const leg of legs) {
+    const val = picker(leg);
+    if (val == null || !Number.isFinite(val)) continue;
+    const qty = leg.quantity != null && leg.quantity > 0 ? leg.quantity : 1;
+    weighted += val * qty;
+    weightSum += qty;
+    rawSum += val;
+    rawCount += 1;
+  }
+  if (weightSum > 0) return Math.round((weighted / weightSum) * 100) / 100;
+  if (rawCount > 0) return Math.round((rawSum / rawCount) * 100) / 100;
+  return null;
+}
+
+/**
+ * 将同一头寸（positionId）下的多腿加仓/分批止盈合并成一条完整头寸记录，便于一次复盘覆盖整波思路。
+ */
+export function groupOrdersByPosition(
+  orders: Order[],
+  pnlSort: ReviewPnlSort | null = null,
+): PositionSummaryRow[] {
+  if (orders.length === 0) return [];
+
+  const buckets = new Map<string, Order[]>();
+  for (const order of orders) {
+    const key = order.positionId || `single:${order.id}`;
+    const list = buckets.get(key) ?? [];
+    list.push(order);
+    buckets.set(key, list);
+  }
+
+  const summaries: PositionSummaryRow[] = [];
+  for (const [positionId, rawLegs] of buckets.entries()) {
+    const legs = [...rawLegs].sort((a, b) => {
+      const byEntry = a.entryTime.localeCompare(b.entryTime);
+      if (byEntry !== 0) return byEntry;
+      const byExit = a.exitTime.localeCompare(b.exitTime);
+      if (byExit !== 0) return byExit;
+      return a.tradeNumber.localeCompare(b.tradeNumber, undefined, { numeric: true });
+    });
+    const primaryOrder = legs.find((l) => l.role === "open") ?? legs[0];
+    let profitSum = 0;
+    let hasProfit = false;
+    let qtySum = 0;
+    let hasQty = false;
+    let maxMae: number | null = null;
+    let maxMfe: number | null = null;
+    let entryTime = legs[0].entryTime;
+    let exitTime = legs[0].exitTime;
+
+    for (const leg of legs) {
+      if (leg.profit != null) {
+        profitSum += leg.profit;
+        hasProfit = true;
+      }
+      if (leg.quantity != null) {
+        qtySum += leg.quantity;
+        hasQty = true;
+      }
+      if (leg.mae != null) {
+        const mag = Math.abs(leg.mae);
+        maxMae = maxMae == null ? mag : Math.max(maxMae, mag);
+      }
+      if (leg.mfe != null) {
+        const mag = Math.abs(leg.mfe);
+        maxMfe = maxMfe == null ? mag : Math.max(maxMfe, mag);
+      }
+      if (leg.entryTime < entryTime) entryTime = leg.entryTime;
+      if (leg.exitTime > exitTime) exitTime = leg.exitTime;
+    }
+
+    const background = legs.find((l) => l.background.trim())?.background ?? "";
+    const description = legs.find((l) => l.description.trim())?.description ?? "";
+    const improvement = legs.find((l) => l.improvement.trim())?.improvement ?? "";
+    const trendAlignment =
+      legs.find((l) => l.trendAlignment != null)?.trendAlignment ?? null;
+    const tradeStyle: TradeStyle = legs.some((l) => l.tradeStyle === "swing") ? "swing" : "scalp";
+    const reviewGrade: ReviewGrade | null =
+      legs.find((l) => l.reviewGrade === "red_flag")?.reviewGrade ??
+      legs.find((l) => l.reviewGrade === "a_plus")?.reviewGrade ??
+      legs.find((l) => l.reviewGrade === "skip_be")?.reviewGrade ??
+      null;
+    const screenshots = [...new Set(legs.flatMap((l) => l.screenshots ?? []).filter(Boolean))];
+
+    summaries.push({
+      positionId,
+      primaryOrder,
+      legs,
+      legCount: legs.length,
+      symbol: primaryOrder.symbol,
+      account: primaryOrder.account,
+      side: primaryOrder.side,
+      totalQuantity: hasQty ? Math.round(qtySum * 100) / 100 : null,
+      avgEntryPrice: weightedAverage(legs, (l) => l.entryPrice),
+      avgExitPrice: weightedAverage(legs, (l) => l.exitPrice),
+      entryTime,
+      exitTime,
+      totalProfit: hasProfit ? Math.round(profitSum * 100) / 100 : null,
+      maxMae,
+      maxMfe,
+      tradeStyle,
+      trendAlignment,
+      reviewed: legs.every((l) => l.reviewed),
+      reviewGrade,
+      background,
+      description,
+      improvement,
+      customFields: mergeCustomFieldDicts(legs),
+      screenshots,
+    });
+  }
+
+  summaries.sort((a, b) => {
+    if (pnlSort) {
+      if (a.totalProfit != null || b.totalProfit != null) {
+        if (a.totalProfit == null) return 1;
+        if (b.totalProfit == null) return -1;
+        const diff = pnlSort === "profit_desc" ? b.totalProfit - a.totalProfit : a.totalProfit - b.totalProfit;
+        if (diff !== 0) return diff;
+      }
+    }
+    const byEntry = b.entryTime.localeCompare(a.entryTime);
+    if (byEntry !== 0) return byEntry;
+    return b.primaryOrder.tradeNumber.localeCompare(a.primaryOrder.tradeNumber, undefined, { numeric: true });
+  });
+
+  return summaries;
 }

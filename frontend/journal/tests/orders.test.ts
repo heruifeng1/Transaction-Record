@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { classifyTradeStyle } from "../lib/classifyTradeStyle";
 import {
+  batchSkipBreakevenOrders,
   commitOrderImport,
   createDictGroup,
   createDictItem,
@@ -19,6 +20,7 @@ import {
   updateDictItem,
   updateNotes,
   updateOrder,
+  updatePositionOrders,
 } from "../lib/db";
 import {
   applySlashSelection,
@@ -27,7 +29,7 @@ import {
   removeCustomFieldValue,
   toggleCustomFieldValue,
 } from "../lib/slashDict";
-import { groupOrdersIntoSessions, summarizeWinRate } from "../lib/groupSessions";
+import { groupOrdersIntoSessions, sortOrdersByPnl, summarizeWinRate } from "../lib/groupSessions";
 import { planOrderImport } from "../lib/importDiff";
 import { linkPositions } from "../lib/linkPositions";
 import { parseMoney, parseNinjaGrid } from "../lib/parseNinja";
@@ -73,6 +75,8 @@ function draft(
     tradeStyle: "scalp",
     trendAlignment: null,
     reviewed: false,
+    reviewGrade: null,
+    screenshots: [],
     customFields: {},
     positionId: "",
     linkedOrderId: null,
@@ -460,6 +464,35 @@ describe("groupOrdersIntoSessions", () => {
 
     const allFlat = summarizeWinRate([{ profit: 2 }, { profit: -3.5 }, { profit: 0 }]);
     expect(allFlat).toEqual({ winCount: 0, lossCount: 0, breakevenCount: 3, winRate: null });
+  });
+
+  it("sorts orders globally by profit_desc and loss_desc with null profits last and position leg metadata", () => {
+    const trades = [
+      draft({ tradeNumber: "1", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-24T20:00:00", exitTime: "2026-11-24T20:05:00", profit: 40, positionId: "pos-win" }),
+      draft({ tradeNumber: "2", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-24T20:01:00", exitTime: "2026-11-24T20:08:00", profit: 140, positionId: "pos-win" }),
+      draft({ tradeNumber: "3", account: "A", symbol: "MNQ 12-26", side: "short", entryTime: "2026-11-25T21:00:00", exitTime: "2026-11-25T21:10:00", profit: -296, positionId: "pos-big-loss" }),
+      draft({ tradeNumber: "4", account: "A", symbol: "MNQ 12-26", side: "short", entryTime: "2026-11-26T22:00:00", exitTime: "2026-11-26T22:02:00", profit: 40, positionId: "pos-tie" }),
+      draft({ tradeNumber: "5", account: "A", symbol: "MES 12-26", side: "long", entryTime: "2026-11-26T23:00:00", exitTime: "2026-11-26T23:05:00", profit: null, positionId: "pos-null" }),
+    ];
+
+    const profitSorted = sortOrdersByPnl(trades, "profit_desc");
+    expect(profitSorted.map((r) => r.order.tradeNumber)).toEqual(["2", "4", "1", "3", "5"]);
+    expect(profitSorted[0]).toMatchObject({
+      isPositionStart: true,
+      isMultiLeg: true,
+      positionLegIndex: 2,
+      positionLegCount: 2,
+      positionProfit: 180,
+    });
+    expect(profitSorted[2]).toMatchObject({
+      isMultiLeg: true,
+      positionLegIndex: 1,
+      positionLegCount: 2,
+      positionProfit: 180,
+    });
+
+    const lossSorted = sortOrdersByPnl(trades, "loss_desc");
+    expect(lossSorted.map((r) => r.order.tradeNumber)).toEqual(["3", "4", "1", "2", "5"]);
   });
 });
 
@@ -860,5 +893,80 @@ describe("dictionary groups, slash commands, and customFields storage", () => {
     expect(listOrders(db)[0].trendAlignment).toBe("with_trend");
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("persists reviewGrade & screenshots, supports position sync and batch breakeven skip", () => {
+    const db = openDatabase(":memory:");
+    const trades = [
+      draft({
+        tradeNumber: "1",
+        account: "A",
+        symbol: "MES 12-26",
+        side: "long",
+        entryTime: "2026-11-24T20:00:00",
+        exitTime: "2026-11-24T20:05:00",
+        profit: 45,
+        positionId: "pos:multi",
+      }),
+      draft({
+        tradeNumber: "2",
+        account: "A",
+        symbol: "MES 12-26",
+        side: "long",
+        entryTime: "2026-11-24T20:02:00",
+        exitTime: "2026-11-24T20:07:00",
+        profit: 65,
+        positionId: "pos:multi",
+        role: "add",
+      }),
+      draft({
+        tradeNumber: "3",
+        account: "A",
+        symbol: "MES 12-26",
+        side: "short",
+        entryTime: "2026-11-24T21:00:00",
+        exitTime: "2026-11-24T21:01:00",
+        profit: -1.88,
+        positionId: "pos:be",
+      }),
+      draft({
+        tradeNumber: "4",
+        account: "A",
+        symbol: "MES 12-26",
+        side: "short",
+        entryTime: "2026-11-24T21:10:00",
+        exitTime: "2026-11-24T21:15:00",
+        profit: -120,
+        positionId: "pos:loss",
+      }),
+    ];
+    importOrders(db, trades);
+
+    const synced = updatePositionOrders(db, "pos:multi", {
+      trendAlignment: "with_trend",
+      reviewGrade: "a_plus",
+      screenshots: ["shot_1.png"],
+      description: "强趋势回调高2加仓",
+      reviewed: true,
+    });
+    expect(synced).toHaveLength(2);
+    expect(synced.every((o) => o.reviewGrade === "a_plus" && o.reviewed)).toBe(true);
+    expect(synced[1].screenshots).toEqual(["shot_1.png"]);
+
+    // Re-importing raw rows preserves reviewGrade and screenshots
+    importOrders(db, trades);
+    const reloaded = listOrders(db);
+    expect(reloaded[0].reviewGrade).toBe("a_plus");
+    expect(reloaded[0].screenshots).toEqual(["shot_1.png"]);
+
+    // batchSkipBreakevenOrders only archives |profit| < $5
+    const skipped = batchSkipBreakevenOrders(db, ["A::3::MES 12-26", "A::4::MES 12-26"]);
+    expect(skipped.map((o) => o.tradeNumber)).toEqual(["3"]);
+    expect(skipped[0].reviewed).toBe(true);
+    expect(skipped[0].reviewGrade).toBe("skip_be");
+
+    const lossOrder = listOrders(db).find((o) => o.tradeNumber === "4")!;
+    expect(lossOrder.reviewed).toBe(false);
+    db.close();
   });
 });

@@ -4,11 +4,16 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { JOURNAL_COLUMNS, type JournalColumnId } from "@/lib/columns";
+import { analyzeOrderEfficiency } from "@/lib/efficiency";
 import {
   BREAKEVEN_PROFIT_THRESHOLD,
+  groupOrdersByPosition,
   groupOrdersIntoSessions,
   rootSymbol,
+  sortOrdersByPnl,
   summarizeWinRate,
+  type PositionSummaryRow,
+  type ReviewPnlSort,
   type SessionOrderRow,
 } from "@/lib/groupSessions";
 import type { OrderImportDecisions, OrderImportPreview } from "@/lib/importDiff";
@@ -19,7 +24,7 @@ import {
   toggleCustomFieldValue,
   type SlashMatch,
 } from "@/lib/slashDict";
-import type { DictGroup, DictItem, Order, TradeStyle, TrendAlignment } from "@/lib/types";
+import type { DictGroup, DictItem, Order, ReviewGrade, TradeStyle, TrendAlignment } from "@/lib/types";
 import ImportConflictModal, {
   type ImportModalState,
   type KlineBlockDecision,
@@ -99,6 +104,7 @@ function chartTrade(order: Order) {
 const COLUMNS = JOURNAL_COLUMNS;
 type ColumnId = JournalColumnId;
 type ReviewMode = "pending" | "archived" | "all";
+type ViewGranularity = "order" | "position";
 type NoteField = "background" | "description" | "improvement";
 
 interface SlashPopupState {
@@ -145,6 +151,15 @@ export default function Journal({
   const [trendFilter, setTrendFilter] = useState<"" | TrendAlignment | "unset">("");
   const [trendErrorOrderId, setTrendErrorOrderId] = useState<string | null>(null);
   const [reviewMode, setReviewMode] = useState<ReviewMode>("pending");
+  const [reviewPnlSort, setReviewPnlSort] = useState<ReviewPnlSort | null>(null);
+  const [viewGranularity, setViewGranularity] = useState<ViewGranularity>("order");
+  const [hideBreakeven, setHideBreakeven] = useState(false);
+  const [confirmBatchSkip, setConfirmBatchSkip] = useState(false);
+  const [batchSkipBusy, setBatchSkipBusy] = useState(false);
+  const [capturingShot, setCapturingShot] = useState(false);
+  const [promotingStudy, setPromotingStudy] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [lightboxShot, setLightboxShot] = useState<string | null>(null);
   const [editingIds, setEditingIds] = useState<Record<string, boolean>>({});
   const [savingIds, setSavingIds] = useState<Record<string, boolean>>({});
   const [reviewPanelOpen, setReviewPanelOpen] = useState(true);
@@ -162,6 +177,10 @@ export default function Journal({
   const drawerFieldRefs = useRef<Partial<Record<NoteField, HTMLTextAreaElement | null>>>({});
   const patchSeqRef = useRef<Record<string, number>>({});
   const dictPopoverRef = useRef<HTMLDivElement>(null);
+  const screenshotWaitersRef = useRef<
+    Map<string, { resolve: (dataUrl: string) => void; reject: (err: Error) => void }>
+  >(new Map());
+  const keyboardRef = useRef<{ handle: (event: KeyboardEvent) => void }>({ handle: () => {} });
 
   useEffect(() => {
     if (!openDictPicker) return;
@@ -185,6 +204,37 @@ export default function Journal({
   useEffect(() => {
     setOpenDictPicker(null);
   }, [activeId]);
+
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as {
+        type?: string;
+        requestId?: string;
+        dataUrl?: string;
+        error?: string;
+      } | null;
+      if (!data || data.type !== "journal:screenshot-result" || !data.requestId) return;
+      const waiter = screenshotWaitersRef.current.get(data.requestId);
+      if (!waiter) return;
+      screenshotWaitersRef.current.delete(data.requestId);
+      if (data.dataUrl) {
+        waiter.resolve(data.dataUrl);
+      } else {
+        waiter.reject(new Error(data.error || "图表截图失败"));
+      }
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      keyboardRef.current.handle(event);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     setOrders(initialOrders);
@@ -401,11 +451,34 @@ export default function Journal({
     };
   }, [baseFilteredOrders]);
 
+  const breakevenPendingOrders = useMemo(
+    () =>
+      baseFilteredOrders.filter(
+        (order) =>
+          !order.reviewed &&
+          order.profit != null &&
+          Math.abs(order.profit) < BREAKEVEN_PROFIT_THRESHOLD,
+      ),
+    [baseFilteredOrders],
+  );
+
   const filteredOrders = useMemo(() => {
-    if (reviewMode === "pending") return baseFilteredOrders.filter((order) => !order.reviewed);
+    if (reviewMode === "pending") {
+      return baseFilteredOrders.filter((order) => {
+        if (order.reviewed) return false;
+        if (
+          hideBreakeven &&
+          order.profit != null &&
+          Math.abs(order.profit) < BREAKEVEN_PROFIT_THRESHOLD
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
     if (reviewMode === "archived") return baseFilteredOrders.filter((order) => order.reviewed);
     return baseFilteredOrders;
-  }, [baseFilteredOrders, reviewMode]);
+  }, [baseFilteredOrders, reviewMode, hideBreakeven]);
 
   const prevBackgroundOrderById = useMemo(() => {
     const sorted = [...baseFilteredOrders].sort((a, b) => {
@@ -428,6 +501,32 @@ export default function Journal({
     const grouped = groupOrdersIntoSessions(filteredOrders);
     return newestFirst ? grouped : [...grouped].reverse();
   }, [filteredOrders, newestFirst]);
+
+  const pnlSortedRows = useMemo(
+    () =>
+      viewGranularity === "order" && reviewMode === "pending" && reviewPnlSort
+        ? sortOrdersByPnl(filteredOrders, reviewPnlSort)
+        : null,
+    [viewGranularity, reviewMode, reviewPnlSort, filteredOrders],
+  );
+
+  const positionRows = useMemo(
+    () =>
+      viewGranularity === "position"
+        ? groupOrdersByPosition(filteredOrders, reviewMode === "pending" ? reviewPnlSort : null)
+        : null,
+    [viewGranularity, filteredOrders, reviewMode, reviewPnlSort],
+  );
+
+  const displayedOrderQueue = useMemo(() => {
+    if (positionRows) return positionRows.map((pos) => pos.primaryOrder);
+    if (pnlSortedRows) return pnlSortedRows.map((r) => r.order);
+    return sessions.flatMap((s) => s.rows.map((r) => r.order));
+  }, [positionRows, pnlSortedRows, sessions]);
+
+  function toggleReviewPnlSort(target: ReviewPnlSort) {
+    setReviewPnlSort((prev) => (prev === target ? null : target));
+  }
 
   const overview = useMemo(() => {
     let netProfit = 0;
@@ -714,6 +813,39 @@ export default function Journal({
     });
   }
 
+  function shouldSyncPosition(order: Order): boolean {
+    return viewGranularity === "position" && positionOrders(order).length > 1;
+  }
+
+  function mergeUpdatedOrders(updatedList: Order[]) {
+    if (updatedList.length === 0) return;
+    const map = new Map(updatedList.map((o) => [o.id, o]));
+    setOrders((prev) => prev.map((row) => map.get(row.id) ?? row));
+  }
+
+  async function patchOrderOrPosition(
+    order: Order,
+    patchBody: Record<string, unknown>,
+    syncPosition = shouldSyncPosition(order),
+  ): Promise<Order[]> {
+    const url = syncPosition
+      ? `/api/positions/${encodeURIComponent(order.positionId)}`
+      : `/api/orders/${encodeURIComponent(order.id)}`;
+    const response = await fetch(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patchBody),
+    });
+    const payload = (await response.json()) as (Order & { orders?: Order[]; error?: string });
+    if (!response.ok) {
+      throw new Error(payload.error || "更新失败");
+    }
+    if (syncPosition && Array.isArray(payload.orders)) {
+      return payload.orders;
+    }
+    return [payload];
+  }
+
   async function selectSlashItem(order: Order, field: NoteField, group: DictGroup, item: DictItem) {
     if (!slashPopup) return;
     const currentText = getNoteValue(order, field);
@@ -756,25 +888,22 @@ export default function Journal({
         }
       });
 
-      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [field]: nextText, customFields: nextCustomFields }),
-      });
-      if (patchSeqRef.current[order.id] !== seq) return;
-      if (!response.ok) {
-        const payload = (await response.json()) as { error?: string };
-        setError(payload.error || "写入字典字段失败");
+      try {
+        const updated = await patchOrderOrPosition(order, {
+          [field]: nextText,
+          customFields: nextCustomFields,
+        });
+        if (patchSeqRef.current[order.id] !== seq) return;
+        mergeUpdatedOrders(updated);
+        clearOrderDrafts(order.id, [field]);
+        setStatus(`已记录「${group.name}」：${item.label}`);
+      } catch (reason) {
+        if (patchSeqRef.current[order.id] !== seq) return;
+        setError(reason instanceof Error ? reason.message : "写入字典字段失败");
         setOrders((prev) =>
           prev.map((row) => (row.id === order.id ? { ...row, ...previousSnapshot } : row)),
         );
-        return;
       }
-      const updated = (await response.json()) as Order;
-      if (patchSeqRef.current[order.id] !== seq) return;
-      setOrders((prev) => prev.map((row) => (row.id === order.id ? updated : row)));
-      clearOrderDrafts(order.id, [field]);
-      setStatus(`已记录「${group.name}」：${item.label}`);
       return;
     }
 
@@ -827,54 +956,53 @@ export default function Journal({
       }
     });
 
-    const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [field]: nextText, customFields: nextCustomFields }),
-    });
-    if (patchSeqRef.current[order.id] !== seq) return;
-    if (!response.ok) {
-      const payload = (await response.json()) as { error?: string };
-      setError(payload.error || "写入字典字段失败");
+    try {
+      const updated = await patchOrderOrPosition(order, {
+        [field]: nextText,
+        customFields: nextCustomFields,
+      });
+      if (patchSeqRef.current[order.id] !== seq) return;
+      mergeUpdatedOrders(updated);
+      setStatus(
+        added ? `已勾选「${group.name}」：${item.label}（可继续多选）` : `已取消「${group.name}」：${item.label}`,
+      );
+    } catch (reason) {
+      if (patchSeqRef.current[order.id] !== seq) return;
+      setError(reason instanceof Error ? reason.message : "写入字典字段失败");
       setOrders((prev) =>
         prev.map((row) => (row.id === order.id ? { ...row, ...previousSnapshot } : row)),
       );
-      return;
     }
-    const updated = (await response.json()) as Order;
-    if (patchSeqRef.current[order.id] !== seq) return;
-    setOrders((prev) => prev.map((row) => (row.id === order.id ? updated : row)));
-    setStatus(
-      added ? `已勾选「${group.name}」：${item.label}（可继续多选）` : `已取消「${group.name}」：${item.label}`,
-    );
   }
 
   async function patchCustomFields(order: Order, nextCustomFields: Record<string, string[]>, successMsg?: string) {
-    const previous = order.customFields ?? {};
+    const syncPos = shouldSyncPosition(order);
+    const affectedIds = new Set(
+      syncPos ? positionOrders(order).map((l) => l.id) : [order.id],
+    );
+    const previousMap = new Map(
+      orders.filter((item) => affectedIds.has(item.id)).map((item) => [item.id, item.customFields ?? {}]),
+    );
     const seq = (patchSeqRef.current[order.id] ?? 0) + 1;
     patchSeqRef.current[order.id] = seq;
     setError("");
     setOrders((prev) =>
-      prev.map((item) => (item.id === order.id ? { ...item, customFields: nextCustomFields } : item)),
+      prev.map((item) => (affectedIds.has(item.id) ? { ...item, customFields: nextCustomFields } : item)),
     );
-    const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ customFields: nextCustomFields }),
-    });
-    if (patchSeqRef.current[order.id] !== seq) return;
-    if (!response.ok) {
-      const payload = (await response.json()) as { error?: string };
-      setError(payload.error || "字段更新失败");
+    try {
+      const updated = await patchOrderOrPosition(order, { customFields: nextCustomFields }, syncPos);
+      if (patchSeqRef.current[order.id] !== seq) return;
+      mergeUpdatedOrders(updated);
+      if (successMsg) setStatus(successMsg);
+    } catch (reason) {
+      if (patchSeqRef.current[order.id] !== seq) return;
+      setError(reason instanceof Error ? reason.message : "字段更新失败");
       setOrders((prev) =>
-        prev.map((item) => (item.id === order.id ? { ...item, customFields: previous } : item)),
+        prev.map((item) =>
+          affectedIds.has(item.id) ? { ...item, customFields: previousMap.get(item.id) ?? {} } : item,
+        ),
       );
-      return;
     }
-    const updated = (await response.json()) as Order;
-    if (patchSeqRef.current[order.id] !== seq) return;
-    setOrders((prev) => prev.map((item) => (item.id === order.id ? updated : item)));
-    if (successMsg) setStatus(successMsg);
   }
 
   async function toggleCustomTag(order: Order, group: DictGroup, label: string) {
@@ -934,10 +1062,12 @@ export default function Journal({
 
   async function saveNotes(order: Order) {
     if (order.reviewed && !editingIds[order.id]) return;
+    const syncPos = shouldSyncPosition(order);
     const background = getNoteValue(order, "background");
     const description = getNoteValue(order, "description");
     const improvement = getNoteValue(order, "improvement");
     if (
+      !syncPos &&
       background === order.background &&
       description === order.description &&
       improvement === order.improvement
@@ -950,25 +1080,26 @@ export default function Journal({
       description: order.description,
       improvement: order.improvement,
     };
+    const affectedIds = new Set(syncPos ? positionOrders(order).map((l) => l.id) : [order.id]);
     setOrders((prev) =>
       prev.map((item) =>
-        item.id === order.id ? { ...item, background, description, improvement } : item,
+        affectedIds.has(item.id) ? { ...item, background, description, improvement } : item,
       ),
     );
-    const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ background, description, improvement }),
-    });
-    if (!response.ok) {
-      const payload = (await response.json()) as { error?: string };
-      setError(payload.error || "保存失败");
+    try {
+      const updated = await patchOrderOrPosition(
+        order,
+        { background, description, improvement },
+        syncPos,
+      );
+      mergeUpdatedOrders(updated);
+      clearOrderDrafts(order.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "保存失败");
       setOrders((prev) =>
         prev.map((item) => (item.id === order.id ? { ...item, ...previousSnapshot } : item)),
       );
-      return;
     }
-    clearOrderDrafts(order.id);
   }
 
   async function copyPrevBackground(order: Order, prevVisibleOrder: Order | undefined) {
@@ -1022,45 +1153,84 @@ export default function Journal({
 
   async function toggleTradeStyle(order: Order) {
     if (order.reviewed && !editingIds[order.id]) return;
-    const prevStyle = order.tradeStyle;
+    const syncPos = shouldSyncPosition(order);
+    const affectedIds = new Set(syncPos ? positionOrders(order).map((l) => l.id) : [order.id]);
+    const prevStyles = new Map(
+      orders.filter((item) => affectedIds.has(item.id)).map((item) => [item.id, item.tradeStyle]),
+    );
     const nextStyle: TradeStyle = order.tradeStyle === "swing" ? "scalp" : "swing";
     setError("");
     setOrders((prev) =>
-      prev.map((item) => (item.id === order.id ? { ...item, tradeStyle: nextStyle } : item)),
+      prev.map((item) => (affectedIds.has(item.id) ? { ...item, tradeStyle: nextStyle } : item)),
     );
-    const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tradeStyle: nextStyle }),
-    });
-    if (!response.ok) {
-      const payload = (await response.json()) as { error?: string };
-      setError(payload.error || "类型更新失败");
+    try {
+      const updated = await patchOrderOrPosition(order, { tradeStyle: nextStyle }, syncPos);
+      mergeUpdatedOrders(updated);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "类型更新失败");
       setOrders((prev) =>
-        prev.map((item) => (item.id === order.id ? { ...item, tradeStyle: prevStyle } : item)),
+        prev.map((item) =>
+          affectedIds.has(item.id) ? { ...item, tradeStyle: prevStyles.get(item.id) ?? item.tradeStyle } : item,
+        ),
       );
     }
   }
 
   async function setTrendAlignment(order: Order, nextTrend: TrendAlignment) {
     if (order.reviewed && !editingIds[order.id]) return;
-    if (order.trendAlignment === nextTrend) return;
-    const prevTrend = order.trendAlignment;
+    const syncPos = shouldSyncPosition(order);
+    if (!syncPos && order.trendAlignment === nextTrend) return;
+    const affectedIds = new Set(syncPos ? positionOrders(order).map((l) => l.id) : [order.id]);
+    const prevTrends = new Map(
+      orders.filter((item) => affectedIds.has(item.id)).map((item) => [item.id, item.trendAlignment]),
+    );
     setError("");
     if (trendErrorOrderId === order.id) setTrendErrorOrderId(null);
     setOrders((prev) =>
-      prev.map((item) => (item.id === order.id ? { ...item, trendAlignment: nextTrend } : item)),
+      prev.map((item) => (affectedIds.has(item.id) ? { ...item, trendAlignment: nextTrend } : item)),
     );
-    const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trendAlignment: nextTrend }),
-    });
-    if (!response.ok) {
-      const payload = (await response.json()) as { error?: string };
-      setError(payload.error || "顺/逆势更新失败");
+    try {
+      const updated = await patchOrderOrPosition(order, { trendAlignment: nextTrend }, syncPos);
+      mergeUpdatedOrders(updated);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "顺/逆势更新失败");
       setOrders((prev) =>
-        prev.map((item) => (item.id === order.id ? { ...item, trendAlignment: prevTrend } : item)),
+        prev.map((item) =>
+          affectedIds.has(item.id)
+            ? { ...item, trendAlignment: prevTrends.get(item.id) ?? null }
+            : item,
+        ),
+      );
+    }
+  }
+
+  async function toggleReviewGrade(order: Order, grade: "a_plus" | "red_flag") {
+    const syncPos = shouldSyncPosition(order);
+    const nextGrade: ReviewGrade | null = order.reviewGrade === grade ? null : grade;
+    const affectedIds = new Set(syncPos ? positionOrders(order).map((l) => l.id) : [order.id]);
+    const prevGrades = new Map(
+      orders.filter((item) => affectedIds.has(item.id)).map((item) => [item.id, item.reviewGrade]),
+    );
+    setError("");
+    setOrders((prev) =>
+      prev.map((item) => (affectedIds.has(item.id) ? { ...item, reviewGrade: nextGrade } : item)),
+    );
+    try {
+      const updated = await patchOrderOrPosition(order, { reviewGrade: nextGrade }, syncPos);
+      mergeUpdatedOrders(updated);
+      setStatus(
+        nextGrade === "a_plus"
+          ? `已标为 ⭐ A+ 范例（#${order.tradeNumber}）`
+          : nextGrade === "red_flag"
+            ? `已标为 🚩 红牌警示（#${order.tradeNumber}）`
+            : `已取消精选/红牌标记（#${order.tradeNumber}）`,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "标记更新失败");
+      setOrders((prev) =>
+        prev.map((item) =>
+          affectedIds.has(item.id) ? { ...item, reviewGrade: prevGrades.get(item.id) ?? null } : item,
+        ),
       );
     }
   }
@@ -1070,9 +1240,30 @@ export default function Journal({
     setEditingIds((prev) => ({ ...prev, [orderId]: true }));
   }
 
-  async function confirmOrder(order: Order) {
+  function advanceActiveAfterConfirm(confirmedIds: Set<string>, currentId: string) {
+    if (reviewMode !== "pending" || !chartOpen || activeId !== currentId) return;
+    const idx = displayedOrderQueue.findIndex((item) => item.id === currentId);
+    const remaining = displayedOrderQueue.filter(
+      (item) => !confirmedIds.has(item.id) && !item.reviewed,
+    );
+    const nextOrder =
+      idx >= 0
+        ? displayedOrderQueue
+            .slice(idx + 1)
+            .find((item) => !confirmedIds.has(item.id) && !item.reviewed) ??
+          remaining[0] ??
+          null
+        : remaining[0] ?? null;
+    setActiveId(nextOrder?.id ?? null);
+  }
+
+  async function confirmOrder(order: Order, forceSyncPosition?: boolean) {
     if (savingIds[order.id]) return;
-    if (!order.trendAlignment) {
+    const syncPos = forceSyncPosition ?? shouldSyncPosition(order);
+    const legs = syncPos ? positionOrders(order) : [order];
+    const effectiveTrend =
+      order.trendAlignment ?? legs.find((l) => l.trendAlignment != null)?.trendAlignment ?? null;
+    if (!effectiveTrend) {
       setTrendErrorOrderId(order.id);
       setError(`#${order.tradeNumber} 确认归档前必须先选择「顺势」或「逆势」`);
       openOrder(order);
@@ -1080,38 +1271,40 @@ export default function Journal({
       return;
     }
     const { background, description, improvement } = readRowNotes(order);
+    const patchPayload: Record<string, unknown> = {
+      background,
+      description,
+      improvement,
+      reviewed: true,
+    };
+    if (syncPos) {
+      patchPayload.trendAlignment = effectiveTrend;
+    }
     setSavingIds((prev) => ({ ...prev, [order.id]: true }));
     setError("");
     if (trendErrorOrderId === order.id) setTrendErrorOrderId(null);
     try {
-      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ background, description, improvement, reviewed: true }),
-      });
-      const payload = (await response.json()) as Order & { error?: string };
-      if (!response.ok) {
-        throw new Error(payload.error || "确认归档失败");
-      }
-      setOrders((prev) => prev.map((item) => (item.id === order.id ? payload : item)));
-      clearOrderDrafts(order.id);
+      const updated = await patchOrderOrPosition(order, patchPayload, syncPos);
+      mergeUpdatedOrders(updated);
+      const updatedIds = new Set(updated.map((u) => u.id));
+      for (const uid of updatedIds) clearOrderDrafts(uid);
       setEditingIds((prev) => {
-        if (!prev[order.id]) return prev;
         const next = { ...prev };
-        delete next[order.id];
-        return next;
+        let changed = false;
+        for (const uid of updatedIds) {
+          if (next[uid]) {
+            delete next[uid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
-      setStatus(`已确认归档 #${order.tradeNumber}`);
-      if (reviewMode === "pending" && chartOpen && activeId === order.id) {
-        const orderedQueue = sessions.flatMap((s) => s.rows.map((r) => r.order));
-        const idx = orderedQueue.findIndex((item) => item.id === order.id);
-        const remaining = orderedQueue.filter((item) => item.id !== order.id && !item.reviewed);
-        const nextOrder =
-          idx >= 0
-            ? orderedQueue.slice(idx + 1).find((item) => !item.reviewed) ?? remaining[0] ?? null
-            : remaining[0] ?? null;
-        setActiveId(nextOrder?.id ?? null);
-      }
+      setStatus(
+        syncPos && legs.length > 1
+          ? `已归档整笔头寸（共 ${legs.length} 笔，主单 #${order.tradeNumber}）`
+          : `已确认归档 #${order.tradeNumber}`,
+      );
+      advanceActiveAfterConfirm(updatedIds, order.id);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "确认归档失败");
     } finally {
@@ -1123,27 +1316,183 @@ export default function Journal({
     }
   }
 
-  async function reopenOrder(order: Order) {
+  async function skipSingleBreakeven(order: Order) {
     if (savingIds[order.id]) return;
     setSavingIds((prev) => ({ ...prev, [order.id]: true }));
     setError("");
     try {
-      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
-        method: "PATCH",
+      const response = await fetch("/api/orders/batch-archive", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reviewed: false }),
+        body: JSON.stringify({ ids: [order.id], note: "微幅打平快速归档跳过" }),
       });
-      const payload = (await response.json()) as Order & { error?: string };
-      if (!response.ok) {
-        throw new Error(payload.error || "退回失败");
+      const payload = (await response.json()) as { count?: number; orders?: Order[]; error?: string };
+      if (!response.ok) throw new Error(payload.error || "跳过失败");
+      if (payload.orders?.length) {
+        mergeUpdatedOrders(payload.orders);
+        setStatus(`已跳过打平单 #${order.tradeNumber}`);
+        advanceActiveAfterConfirm(new Set([order.id]), order.id);
       }
-      setOrders((prev) => prev.map((item) => (item.id === order.id ? payload : item)));
-      clearOrderDrafts(order.id);
-      setEditingIds((prev) => {
-        if (!prev[order.id]) return prev;
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "跳过失败");
+    } finally {
+      setSavingIds((prev) => {
         const next = { ...prev };
         delete next[order.id];
         return next;
+      });
+    }
+  }
+
+  async function batchSkipBreakeven() {
+    if (batchSkipBusy || breakevenPendingOrders.length === 0) return;
+    setBatchSkipBusy(true);
+    setError("");
+    try {
+      const ids = breakevenPendingOrders.map((o) => o.id);
+      const response = await fetch("/api/orders/batch-archive", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, note: "微幅打平快速归档跳过" }),
+      });
+      const payload = (await response.json()) as { count?: number; orders?: Order[]; error?: string };
+      if (!response.ok) throw new Error(payload.error || "批量跳过失败");
+      if (payload.orders?.length) mergeUpdatedOrders(payload.orders);
+      setConfirmBatchSkip(false);
+      setStatus(`已批量归档 ${payload.count ?? 0} 笔微幅打平订单（|盈亏| < $${BREAKEVEN_PROFIT_THRESHOLD}）`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "批量跳过失败");
+    } finally {
+      setBatchSkipBusy(false);
+    }
+  }
+
+  async function captureChartScreenshot(order: Order) {
+    if (capturingShot) return;
+    const frameWin = frameRef.current?.contentWindow;
+    if (!frameWin) {
+      setError("图表尚未加载完成，请稍后再试");
+      return;
+    }
+    setCapturingShot(true);
+    setError("");
+    const requestId = `shot_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          screenshotWaitersRef.current.delete(requestId);
+          reject(new Error("等待图表截图超时，请确认 K 线已加载完毕"));
+        }, 8000);
+        screenshotWaitersRef.current.set(requestId, {
+          resolve: (url) => {
+            window.clearTimeout(timer);
+            resolve(url);
+          },
+          reject: (err) => {
+            window.clearTimeout(timer);
+            reject(err);
+          },
+        });
+        frameWin.postMessage({ type: "journal:capture-screenshot", requestId }, window.location.origin);
+      });
+
+      const syncPos = shouldSyncPosition(order);
+      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}/screenshots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataUrl, syncPosition: syncPos }),
+      });
+      const payload = (await response.json()) as {
+        filename?: string;
+        orders?: Order[];
+        order?: Order;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(payload.error || "保存截图失败");
+      if (payload.orders?.length) mergeUpdatedOrders(payload.orders);
+      else if (payload.order) mergeUpdatedOrders([payload.order]);
+      setReviewPanelOpen(true);
+      setStatus(`已截取并绑定 K 线图到 #${order.tradeNumber}`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "截图失败");
+    } finally {
+      setCapturingShot(false);
+    }
+  }
+
+  async function deleteOrderScreenshot(order: Order, filename: string) {
+    setError("");
+    const syncPos = shouldSyncPosition(order);
+    try {
+      const response = await fetch(
+        `/api/orders/${encodeURIComponent(order.id)}/screenshots?file=${encodeURIComponent(filename)}${syncPos ? "&syncPosition=1" : ""}`,
+        { method: "DELETE" },
+      );
+      const payload = (await response.json()) as { orders?: Order[]; order?: Order; error?: string };
+      if (!response.ok) throw new Error(payload.error || "删除截图失败");
+      if (payload.orders?.length) mergeUpdatedOrders(payload.orders);
+      else if (payload.order) mergeUpdatedOrders([payload.order]);
+      if (lightboxShot === filename) setLightboxShot(null);
+      setStatus("已删除该 K 线截图");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "删除截图失败");
+    }
+  }
+
+  async function promoteOrderToStudy(order: Order) {
+    if (promotingStudy) return;
+    setPromotingStudy(true);
+    setError("");
+    try {
+      await saveNotes(order);
+      const response = await fetch(`/api/orders/${encodeURIComponent(order.id)}/promote-study`, {
+        method: "POST",
+      });
+      const payload = (await response.json()) as { title?: string; relativePath?: string; error?: string };
+      if (!response.ok) throw new Error(payload.error || "沉淀失败");
+      setStatus(`已沉淀到学习资料库：${payload.title ?? payload.relativePath}`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "沉淀失败");
+    } finally {
+      setPromotingStudy(false);
+    }
+  }
+
+  function stepActiveOrder(delta: 1 | -1) {
+    if (displayedOrderQueue.length === 0) return;
+    if (!activeId) {
+      openOrder(displayedOrderQueue[0]);
+      return;
+    }
+    const idx = displayedOrderQueue.findIndex((o) => o.id === activeId);
+    if (idx < 0) {
+      openOrder(displayedOrderQueue[0]);
+      return;
+    }
+    const nextIdx = (idx + delta + displayedOrderQueue.length) % displayedOrderQueue.length;
+    openOrder(displayedOrderQueue[nextIdx]);
+  }
+
+  async function reopenOrder(order: Order, forceSyncPosition?: boolean) {
+    if (savingIds[order.id]) return;
+    const syncPos = forceSyncPosition ?? shouldSyncPosition(order);
+    setSavingIds((prev) => ({ ...prev, [order.id]: true }));
+    setError("");
+    try {
+      const updated = await patchOrderOrPosition(order, { reviewed: false }, syncPos);
+      mergeUpdatedOrders(updated);
+      const updatedIds = new Set(updated.map((u) => u.id));
+      for (const uid of updatedIds) clearOrderDrafts(uid);
+      setEditingIds((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const uid of updatedIds) {
+          if (next[uid]) {
+            delete next[uid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
       setStatus(`已移回待复盘 #${order.tradeNumber}`);
     } catch (reason) {
@@ -1156,6 +1505,83 @@ export default function Journal({
       });
     }
   }
+
+  keyboardRef.current.handle = (event: KeyboardEvent) => {
+    if (importModal) return;
+    if (lightboxShot) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setLightboxShot(null);
+      }
+      return;
+    }
+    if (!chartOpen || !activeOrder) return;
+
+    const target = event.target as HTMLElement | null;
+    const tagName = target?.tagName ?? "";
+    const inEditable =
+      tagName === "INPUT" ||
+      tagName === "TEXTAREA" ||
+      tagName === "SELECT" ||
+      Boolean(target?.isContentEditable);
+
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      if (inEditable && target instanceof HTMLTextAreaElement) {
+        target.blur();
+      }
+      void confirmOrder(activeOrder);
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (slashPopup || openDictPicker) return;
+      if (inEditable && target instanceof HTMLElement) {
+        target.blur();
+        return;
+      }
+      if (shortcutsOpen) {
+        setShortcutsOpen(false);
+        return;
+      }
+      setChartOpen(false);
+      return;
+    }
+
+    if (inEditable) return;
+    const key = event.key.toLowerCase();
+    if (event.key === "ArrowDown" || key === "j") {
+      event.preventDefault();
+      stepActiveOrder(1);
+    } else if (event.key === "ArrowUp" || key === "k") {
+      event.preventDefault();
+      stepActiveOrder(-1);
+    } else if (key === "1") {
+      event.preventDefault();
+      void setTrendAlignment(activeOrder, "with_trend");
+    } else if (key === "2") {
+      event.preventDefault();
+      void setTrendAlignment(activeOrder, "counter_trend");
+    } else if (key === "s") {
+      event.preventDefault();
+      if (activeOrder.tradeStyle !== "scalp") void toggleTradeStyle(activeOrder);
+    } else if (key === "w") {
+      event.preventDefault();
+      if (activeOrder.tradeStyle !== "swing") void toggleTradeStyle(activeOrder);
+    } else if (key === "a") {
+      event.preventDefault();
+      void toggleReviewGrade(activeOrder, "a_plus");
+    } else if (key === "r") {
+      event.preventDefault();
+      void toggleReviewGrade(activeOrder, "red_flag");
+    } else if (key === "c") {
+      event.preventDefault();
+      void captureChartScreenshot(activeOrder);
+    } else if (event.key === "?") {
+      event.preventDefault();
+      setShortcutsOpen((v) => !v);
+    }
+  };
 
   function orderColumns(ids: ColumnId[]): ColumnId[] {
     return COLUMNS.map((column) => column.id).filter((id) => ids.includes(id));
@@ -1351,6 +1777,394 @@ export default function Journal({
     }
   }
 
+  function renderOrdersTable(rows: SessionOrderRow[], sessionStartDate: string) {
+    return (
+      <div className="session-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>合约 / 方向</th>
+              {visibleColumns.map((column) => (
+                <th key={column.id}>{column.label}</th>
+              ))}
+              {activeDictColumns.map((group) => (
+                <th key={`dict:${group.id}`} title={`输入 /${group.trigger} 自动填充`}>
+                  {group.name}
+                </th>
+              ))}
+              <th>复盘</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIndex) => {
+              const { order } = row;
+              const prevVisibleOrder = rowIndex > 0 ? rows[rowIndex - 1].order : undefined;
+              const linked = order.linkedOrderId ? byId.get(order.linkedOrderId) : undefined;
+              const isEditing = !!editingIds[order.id];
+              const isSaving = !!savingIds[order.id];
+              const rowClass = [
+                "order-row",
+                order.id === activeId ? "is-active" : "",
+                order.reviewed ? "is-archived" : "",
+                isEditing ? "is-editing" : "",
+                row.isPositionStart ? "row-pos-start" : "",
+                row.positionStripe === 1 ? "row-pos-alt" : "",
+                row.isMultiLeg ? "row-multi-leg" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return (
+                <tr
+                  key={order.id}
+                  data-order-id={order.id}
+                  className={rowClass}
+                  onClick={() => openOrder(order)}
+                >
+                  <td
+                    className="instrument-cell"
+                    title={`${order.symbol} · ${order.account || "未填账户"}`}
+                  >
+                    <span className="sym-pill">{rootSymbol(order.symbol)}</span>
+                    <span className={order.side === "long" ? "side-tag is-long" : "side-tag is-short"}>
+                      {order.side === "long" ? "多" : "空"}
+                    </span>
+                    {order.reviewGrade === "a_plus" ? (
+                      <span className="grade-mini is-aplus" title="A+ 经典范例">A+</span>
+                    ) : order.reviewGrade === "red_flag" ? (
+                      <span className="grade-mini is-redflag" title="红牌警示">红牌</span>
+                    ) : null}
+                    {(order.screenshots?.length ?? 0) > 0 ? (
+                      <span className="shot-count-tag" title={`已保存 ${order.screenshots.length} 张 K 线截图`}>
+                        📷{order.screenshots.length}
+                      </span>
+                    ) : null}
+                  </td>
+                  {visibleColumns.map((column) =>
+                    renderCell(column.id, row, linked, sessionStartDate, prevVisibleOrder),
+                  )}
+                  {activeDictColumns.map((group) => {
+                    const tags = (order.customFields ?? {})[group.id] ?? [];
+                    return (
+                      <td key={`dict:${group.id}`} className="dict-cell">
+                        <div className="dict-tags">
+                          {tags.length > 0 ? (
+                            tags.map((tag) => (
+                              <span key={tag} className="dict-tag">
+                                <span>{tag}</span>
+                              </span>
+                            ))
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </div>
+                      </td>
+                    );
+                  })}
+                  <td className="review-cell" onClick={(event) => event.stopPropagation()}>
+                    <div className="review-actions">
+                      {!order.reviewed ? (
+                        <>
+                          <button
+                            type="button"
+                            className="review-btn is-confirm"
+                            disabled={isSaving}
+                            onClick={() => void confirmOrder(order)}
+                          >
+                            {isSaving ? "保存…" : "确认"}
+                          </button>
+                          {order.profit != null && Math.abs(order.profit) < BREAKEVEN_PROFIT_THRESHOLD ? (
+                            <button
+                              type="button"
+                              className="review-btn is-skip"
+                              disabled={isSaving}
+                              title={`|盈亏| < $${BREAKEVEN_PROFIT_THRESHOLD}，一键标为打平跳过`}
+                              onClick={() => void skipSingleBreakeven(order)}
+                            >
+                              跳过
+                            </button>
+                          ) : null}
+                        </>
+                      ) : !isEditing ? (
+                        <>
+                          <span className="archived-tag">
+                            {order.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                          </span>
+                          <button
+                            type="button"
+                            className="review-btn is-edit"
+                            onClick={() => startEditing(order.id)}
+                          >
+                            编辑
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="review-btn is-confirm"
+                            disabled={isSaving}
+                            onClick={() => void confirmOrder(order)}
+                          >
+                            {isSaving ? "保存…" : "确认"}
+                          </button>
+                          <button
+                            type="button"
+                            className="review-btn is-reopen"
+                            disabled={isSaving}
+                            title="取消归档，移回待复盘"
+                            onClick={() => void reopenOrder(order)}
+                          >
+                            退回
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  function renderPositionsTable(posRows: PositionSummaryRow[]) {
+    return (
+      <div className="session-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>合约 / 方向</th>
+              <th>头寸构成</th>
+              <th>顺/逆势</th>
+              <th>类型</th>
+              <th>持仓时段</th>
+              <th>均价 (进 → 出)</th>
+              <th>总盈亏</th>
+              <th>MAE / MFE</th>
+              <th>市场背景 / 入场依据</th>
+              {activeDictColumns.map((group) => (
+                <th key={`pos-dict:${group.id}`}>{group.name}</th>
+              ))}
+              <th>复盘</th>
+            </tr>
+          </thead>
+          <tbody>
+            {posRows.map((pos) => {
+              const order = pos.primaryOrder;
+              const isAnyEditing = pos.legs.some((l) => !!editingIds[l.id]);
+              const isSaving = pos.legs.some((l) => !!savingIds[l.id]);
+              const isLocked = pos.reviewed && !isAnyEditing;
+              const isActive = pos.legs.some((l) => l.id === activeId);
+              const eff = analyzeOrderEfficiency({
+                profit: pos.totalProfit,
+                mae: pos.maxMae,
+                mfe: pos.maxMfe,
+                etd: null,
+                entryTime: pos.entryTime,
+                exitTime: pos.exitTime,
+              });
+              const rowClass = [
+                "order-row",
+                isActive ? "is-active" : "",
+                pos.reviewed ? "is-archived" : "",
+                isAnyEditing ? "is-editing" : "",
+                pos.legCount > 1 ? "row-multi-leg" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              const bgText = getNoteValue(order, "background").trim();
+              const descText = getNoteValue(order, "description").trim();
+              const combinedPreview = [bgText, descText].filter(Boolean).join("｜");
+
+              return (
+                <tr
+                  key={pos.positionId}
+                  data-position-id={pos.positionId}
+                  className={rowClass}
+                  onClick={() => openOrder(order)}
+                >
+                  <td className="instrument-cell" title={`${pos.symbol} · ${pos.account || "未填账户"}`}>
+                    <span className="sym-pill">{rootSymbol(pos.symbol)}</span>
+                    <span className={pos.side === "long" ? "side-tag is-long" : "side-tag is-short"}>
+                      {pos.side === "long" ? "多" : "空"}
+                    </span>
+                    {pos.reviewGrade === "a_plus" ? (
+                      <span className="grade-mini is-aplus">A+</span>
+                    ) : pos.reviewGrade === "red_flag" ? (
+                      <span className="grade-mini is-redflag">红牌</span>
+                    ) : null}
+                  </td>
+                  <td>
+                    {pos.legCount > 1 ? (
+                      <span className="pos-summary-tag">
+                        {pos.legCount} 笔合单 · #{pos.legs.map((l) => l.tradeNumber).join(",#")}
+                      </span>
+                    ) : (
+                      <span>#{order.tradeNumber}</span>
+                    )}
+                    {pos.totalQuantity != null ? (
+                      <span className="muted"> ({pos.totalQuantity}手)</span>
+                    ) : null}
+                  </td>
+                  <td onClick={(event) => event.stopPropagation()}>
+                    {isLocked ? (
+                      pos.trendAlignment ? (
+                        <span
+                          className={
+                            pos.trendAlignment === "with_trend" ? "trend-pill is-with" : "trend-pill is-counter"
+                          }
+                        >
+                          {pos.trendAlignment === "with_trend" ? "顺势" : "逆势"}
+                        </span>
+                      ) : (
+                        <span className="muted">—</span>
+                      )
+                    ) : (
+                      <div
+                        className={
+                          trendErrorOrderId === order.id && !pos.trendAlignment
+                            ? "trend-segmented is-table is-error"
+                            : "trend-segmented is-table"
+                        }
+                        role="group"
+                        aria-label={`头寸顺逆势 ${order.tradeNumber}`}
+                      >
+                        <button
+                          type="button"
+                          className={
+                            pos.trendAlignment === "with_trend" ? "trend-btn is-with is-active" : "trend-btn is-with"
+                          }
+                          onClick={() => void setTrendAlignment(order, "with_trend")}
+                        >
+                          顺势
+                        </button>
+                        <button
+                          type="button"
+                          className={
+                            pos.trendAlignment === "counter_trend"
+                              ? "trend-btn is-counter is-active"
+                              : "trend-btn is-counter"
+                          }
+                          onClick={() => void setTrendAlignment(order, "counter_trend")}
+                        >
+                          逆势
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                  <td onClick={(event) => event.stopPropagation()}>
+                    <button
+                      type="button"
+                      disabled={isLocked}
+                      className={pos.tradeStyle === "swing" ? "style-pill is-swing" : "style-pill is-scalp"}
+                      onClick={() => void toggleTradeStyle(order)}
+                    >
+                      {pos.tradeStyle === "swing" ? "波段" : "Scalp"}
+                    </button>
+                  </td>
+                  <td title={`${formatTime(pos.entryTime)} ~ ${formatTime(pos.exitTime)}`}>
+                    {pos.entryTime.slice(5, 16).replace("T", " ")} · {eff.durationLabel}
+                  </td>
+                  <td className="muted">
+                    {pos.avgEntryPrice ?? "—"} → {pos.avgExitPrice ?? "—"}
+                  </td>
+                  <td className={moneyClass(pos.totalProfit)}>{formatSignedMoney(pos.totalProfit)}</td>
+                  <td className="muted">
+                    {pos.maxMae != null ? `-$${pos.maxMae.toFixed(0)}` : "—"} /{" "}
+                    {pos.maxMfe != null ? `+$${pos.maxMfe.toFixed(0)}` : "—"}
+                  </td>
+                  <td
+                    className="notes notes-preview-cell"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openOrder(order, "description");
+                    }}
+                  >
+                    <div className={combinedPreview ? "note-preview" : "note-preview is-empty"}>
+                      {combinedPreview || (isLocked ? "—" : "点击整笔头寸统一复盘…")}
+                    </div>
+                  </td>
+                  {activeDictColumns.map((group) => {
+                    const tags = pos.customFields[group.id] ?? [];
+                    return (
+                      <td key={`pos-dict:${group.id}`} className="dict-cell">
+                        <div className="dict-tags">
+                          {tags.length > 0 ? (
+                            tags.map((tag) => (
+                              <span key={tag} className="dict-tag">
+                                <span>{tag}</span>
+                              </span>
+                            ))
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </div>
+                      </td>
+                    );
+                  })}
+                  <td className="review-cell" onClick={(event) => event.stopPropagation()}>
+                    <div className="review-actions">
+                      {!pos.reviewed ? (
+                        <button
+                          type="button"
+                          className="review-btn is-confirm"
+                          disabled={isSaving}
+                          onClick={() => void confirmOrder(order, true)}
+                        >
+                          {isSaving ? "保存…" : "确认"}
+                        </button>
+                      ) : !isAnyEditing ? (
+                        <>
+                          <span className="archived-tag">
+                            {pos.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                          </span>
+                          <button
+                            type="button"
+                            className="review-btn is-edit"
+                            onClick={() => {
+                              setEditingIds((prev) => {
+                                const next = { ...prev };
+                                for (const leg of pos.legs) next[leg.id] = true;
+                                return next;
+                              });
+                            }}
+                          >
+                            编辑
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="review-btn is-confirm"
+                            disabled={isSaving}
+                            onClick={() => void confirmOrder(order, true)}
+                          >
+                            {isSaving ? "保存…" : "确认"}
+                          </button>
+                          <button
+                            type="button"
+                            className="review-btn is-reopen"
+                            disabled={isSaving}
+                            onClick={() => void reopenOrder(order, true)}
+                          >
+                            退回
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
   return (
     <div
       className={[
@@ -1473,7 +2287,7 @@ export default function Journal({
             </div>
           ) : null}
         </div>
-        {sessions.length > 0 ? (
+        {!positionRows && !pnlSortedRows && sessions.length > 0 ? (
           <>
             <button type="button" className="ghost" onClick={() => setNewestFirst((v) => !v)}>
               {newestFirst ? "最新时段在前" : "最早时段在前"}
@@ -1488,37 +2302,158 @@ export default function Journal({
 
       {orders.length > 0 ? (
         <div className="review-mode-bar" role="region" aria-label="复盘状态切换">
-          <div className="review-tabs" role="tablist" aria-label="复盘视图">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={reviewMode === "pending"}
-              className={reviewMode === "pending" ? "review-tab is-active" : "review-tab"}
-              onClick={() => setReviewMode("pending")}
-            >
-              <span>复盘模式</span>
-              <span className="review-tab-count">{reviewCounts.pending}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={reviewMode === "archived"}
-              className={reviewMode === "archived" ? "review-tab is-active" : "review-tab"}
-              onClick={() => setReviewMode("archived")}
-            >
-              <span>已归档</span>
-              <span className="review-tab-count">{reviewCounts.archived}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={reviewMode === "all"}
-              className={reviewMode === "all" ? "review-tab is-active" : "review-tab"}
-              onClick={() => setReviewMode("all")}
-            >
-              <span>全部日志</span>
-              <span className="review-tab-count">{reviewCounts.total}</span>
-            </button>
+          <div className="review-mode-left">
+            <div className="review-tabs" role="tablist" aria-label="复盘视图">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reviewMode === "pending"}
+                className={reviewMode === "pending" ? "review-tab is-active" : "review-tab"}
+                onClick={() => setReviewMode("pending")}
+              >
+                <span>复盘模式</span>
+                <span className="review-tab-count">{reviewCounts.pending}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reviewMode === "archived"}
+                className={reviewMode === "archived" ? "review-tab is-active" : "review-tab"}
+                onClick={() => setReviewMode("archived")}
+              >
+                <span>已归档</span>
+                <span className="review-tab-count">{reviewCounts.archived}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reviewMode === "all"}
+                className={reviewMode === "all" ? "review-tab is-active" : "review-tab"}
+                onClick={() => setReviewMode("all")}
+              >
+                <span>全部日志</span>
+                <span className="review-tab-count">{reviewCounts.total}</span>
+              </button>
+            </div>
+            <div className="review-sort-group" role="group" aria-label="复盘粒度">
+              <span className="review-sort-label">粒度</span>
+              <button
+                type="button"
+                className={
+                  viewGranularity === "order"
+                    ? "review-sort-btn is-granularity is-active"
+                    : "review-sort-btn is-granularity"
+                }
+                aria-pressed={viewGranularity === "order"}
+                title="逐笔展示每条成交明细"
+                onClick={() => setViewGranularity("order")}
+              >
+                逐笔
+              </button>
+              <button
+                type="button"
+                className={
+                  viewGranularity === "position"
+                    ? "review-sort-btn is-granularity is-active"
+                    : "review-sort-btn is-granularity"
+                }
+                aria-pressed={viewGranularity === "position"}
+                title="将同头寸（加仓/分批止盈）合并为一条复盘，保存与归档同步到所有子单"
+                onClick={() => setViewGranularity("position")}
+              >
+                按头寸
+              </button>
+            </div>
+            {reviewMode === "pending" ? (
+              <div className="review-sort-group" role="group" aria-label="复盘排序">
+                <span className="review-sort-label">排序</span>
+                <button
+                  type="button"
+                  className={
+                    reviewPnlSort === "profit_desc"
+                      ? "review-sort-btn is-profit is-active"
+                      : "review-sort-btn is-profit"
+                  }
+                  aria-pressed={reviewPnlSort === "profit_desc"}
+                  title={
+                    reviewPnlSort === "profit_desc"
+                      ? "当前按盈利最多优先，再次点击恢复默认分组"
+                      : "按盈利从高到低排序"
+                  }
+                  onClick={() => toggleReviewPnlSort("profit_desc")}
+                >
+                  按盈利
+                </button>
+                <button
+                  type="button"
+                  className={
+                    reviewPnlSort === "loss_desc"
+                      ? "review-sort-btn is-loss is-active"
+                      : "review-sort-btn is-loss"
+                  }
+                  aria-pressed={reviewPnlSort === "loss_desc"}
+                  title={
+                    reviewPnlSort === "loss_desc"
+                      ? "当前按亏损最多优先，再次点击恢复默认分组"
+                      : "按亏损从大到小排序"
+                  }
+                  onClick={() => toggleReviewPnlSort("loss_desc")}
+                >
+                  按亏损
+                </button>
+              </div>
+            ) : null}
+            {reviewMode === "pending" && breakevenPendingOrders.length > 0 ? (
+              <div className="review-sort-group" role="group" aria-label="打平单快速处理">
+                <button
+                  type="button"
+                  className={
+                    hideBreakeven
+                      ? "review-sort-btn is-granularity is-active"
+                      : "review-sort-btn is-granularity"
+                  }
+                  aria-pressed={hideBreakeven}
+                  title={`隐藏 |盈亏| < $${BREAKEVEN_PROFIT_THRESHOLD} 的微幅打平单`}
+                  onClick={() => setHideBreakeven((v) => !v)}
+                >
+                  {hideBreakeven
+                    ? `已隐藏打平 (${breakevenPendingOrders.length})`
+                    : `隐藏打平 (${breakevenPendingOrders.length})`}
+                </button>
+                {!confirmBatchSkip ? (
+                  <button
+                    type="button"
+                    className="review-sort-btn"
+                    title={`一键把当前筛选中的 ${breakevenPendingOrders.length} 笔打平单归档为「打平跳过」`}
+                    onClick={() => setConfirmBatchSkip(true)}
+                  >
+                    跳过打平 ({breakevenPendingOrders.length})
+                  </button>
+                ) : (
+                  <span className="batch-skip-confirm">
+                    <span className="review-sort-label">
+                      跳过 {breakevenPendingOrders.length} 笔打平单？
+                    </span>
+                    <button
+                      type="button"
+                      className="review-btn is-confirm"
+                      disabled={batchSkipBusy}
+                      onClick={() => void batchSkipBreakeven()}
+                    >
+                      {batchSkipBusy ? "归档中…" : "确认跳过"}
+                    </button>
+                    <button
+                      type="button"
+                      className="review-btn is-reopen"
+                      disabled={batchSkipBusy}
+                      onClick={() => setConfirmBatchSkip(false)}
+                    >
+                      取消
+                    </button>
+                  </span>
+                )}
+              </div>
+            ) : null}
           </div>
           <div className="review-progress">
             <span>
@@ -1563,7 +2498,7 @@ export default function Journal({
         </div>
       ) : null}
 
-      {sessions.length > 1 ? (
+      {!positionRows && !pnlSortedRows && sessions.length > 1 ? (
         <nav className="session-nav" aria-label="交易时段快速跳转">
           <span className="session-nav-label">快速跳转：</span>
           {sessions.map((session) => (
@@ -1585,8 +2520,28 @@ export default function Journal({
 
       {orders.length === 0 ? (
         <p className="empty">还没有订单。上传 NinjaTrader 成交网格导出的 Excel。</p>
-      ) : sessions.length === 0 ? (
-        reviewMode === "pending" && reviewCounts.total > 0 && reviewCounts.pending === 0 ? (
+      ) : filteredOrders.length === 0 ? (
+        reviewMode === "pending" && hideBreakeven && breakevenPendingOrders.length > 0 ? (
+          <div className="empty-state">
+            <p>
+              当前待复盘的 {breakevenPendingOrders.length} 笔订单均为微幅打平单（|盈亏| &lt; $
+              {BREAKEVEN_PROFIT_THRESHOLD}），已被隐藏。
+            </p>
+            <div className="empty-actions">
+              <button type="button" className="ghost" onClick={() => setHideBreakeven(false)}>
+                显示打平单（{breakevenPendingOrders.length}）
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={batchSkipBusy}
+                onClick={() => void batchSkipBreakeven()}
+              >
+                {batchSkipBusy ? "归档中…" : `一键跳过归档（${breakevenPendingOrders.length}）`}
+              </button>
+            </div>
+          </div>
+        ) : reviewMode === "pending" && reviewCounts.total > 0 && reviewCounts.pending === 0 ? (
           <div className="empty-state">
             <p>当前筛选条件下的订单已全部复盘归档。</p>
             <div className="empty-actions">
@@ -1610,6 +2565,65 @@ export default function Journal({
         ) : (
           <p className="empty">没有符合筛选条件的订单。</p>
         )
+      ) : positionRows ? (
+        <section className="session-card" key="position-view">
+          <div className="session-header is-static">
+            <div className="session-header-left">
+              <span className="session-title">
+                按头寸合并视图
+                {reviewMode === "pending" && reviewPnlSort
+                  ? reviewPnlSort === "profit_desc"
+                    ? "（盈利最多在前）"
+                    : "（亏损最多在前）"
+                  : ""}
+              </span>
+              <span className="session-time-range">
+                同头寸加仓/分批止盈已聚合，在右侧编辑或归档会同步整笔头寸
+              </span>
+            </div>
+            <div className="session-header-right">
+              <span>{positionRows.length} 个头寸</span>
+              <span className={`session-pnl ${moneyClass(overview.netProfit) ?? ""}`}>
+                {formatSignedMoney(overview.netProfit)}
+              </span>
+              <button
+                type="button"
+                className="review-sort-reset"
+                onClick={() => setViewGranularity("order")}
+              >
+                切回逐笔
+              </button>
+            </div>
+          </div>
+          {renderPositionsTable(positionRows)}
+        </section>
+      ) : pnlSortedRows ? (
+        <section className="session-card" key="pnl-sorted">
+          <div className="session-header is-static">
+            <div className="session-header-left">
+              <span className="session-title">
+                {reviewPnlSort === "profit_desc"
+                  ? "按盈利排序（盈利最多在前）"
+                  : "按亏损排序（亏损最多在前）"}
+              </span>
+              <span className="session-time-range">跨时段统一排序</span>
+            </div>
+            <div className="session-header-right">
+              <span>{overview.orderCount} 笔待复盘</span>
+              <span className={`session-pnl ${moneyClass(overview.netProfit) ?? ""}`}>
+                {formatSignedMoney(overview.netProfit)}
+              </span>
+              <button
+                type="button"
+                className="review-sort-reset"
+                onClick={() => setReviewPnlSort(null)}
+              >
+                恢复按时段
+              </button>
+            </div>
+          </div>
+          {renderOrdersTable(pnlSortedRows, "")}
+        </section>
       ) : (
         sessions.map((session) => {
           const isCollapsed = !!collapsedSessions[session.sessionId];
@@ -1676,142 +2690,30 @@ export default function Journal({
                 </div>
               </button>
 
-              {!isCollapsed ? (
-                <div className="session-table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>合约 / 方向</th>
-                        {visibleColumns.map((column) => (
-                          <th key={column.id}>{column.label}</th>
-                        ))}
-                        {activeDictColumns.map((group) => (
-                          <th key={`dict:${group.id}`} title={`输入 /${group.trigger} 自动填充`}>
-                            {group.name}
-                          </th>
-                        ))}
-                        <th>复盘</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {session.rows.map((row, rowIndex) => {
-                        const { order } = row;
-                        const prevVisibleOrder = rowIndex > 0 ? session.rows[rowIndex - 1].order : undefined;
-                        const linked = order.linkedOrderId ? byId.get(order.linkedOrderId) : undefined;
-                        const isEditing = !!editingIds[order.id];
-                        const isSaving = !!savingIds[order.id];
-                        const rowClass = [
-                          "order-row",
-                          order.id === activeId ? "is-active" : "",
-                          order.reviewed ? "is-archived" : "",
-                          isEditing ? "is-editing" : "",
-                          row.isPositionStart ? "row-pos-start" : "",
-                          row.positionStripe === 1 ? "row-pos-alt" : "",
-                          row.isMultiLeg ? "row-multi-leg" : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" ");
-                        return (
-                          <tr
-                            key={order.id}
-                            data-order-id={order.id}
-                            className={rowClass}
-                            onClick={() => openOrder(order)}
-                          >
-                            <td
-                              className="instrument-cell"
-                              title={`${order.symbol} · ${order.account || "未填账户"}`}
-                            >
-                              <span className="sym-pill">{rootSymbol(order.symbol)}</span>
-                              <span className={order.side === "long" ? "side-tag is-long" : "side-tag is-short"}>
-                                {order.side === "long" ? "多" : "空"}
-                              </span>
-                            </td>
-                            {visibleColumns.map((column) =>
-                              renderCell(column.id, row, linked, session.startDate, prevVisibleOrder),
-                            )}
-                            {activeDictColumns.map((group) => {
-                              const tags = (order.customFields ?? {})[group.id] ?? [];
-                              return (
-                                <td key={`dict:${group.id}`} className="dict-cell">
-                                  <div className="dict-tags">
-                                    {tags.length > 0 ? (
-                                      tags.map((tag) => (
-                                        <span key={tag} className="dict-tag">
-                                          <span>{tag}</span>
-                                        </span>
-                                      ))
-                                    ) : (
-                                      <span className="muted">—</span>
-                                    )}
-                                  </div>
-                                </td>
-                              );
-                            })}
-                            <td className="review-cell" onClick={(event) => event.stopPropagation()}>
-                              <div className="review-actions">
-                                {!order.reviewed ? (
-                                  <button
-                                    type="button"
-                                    className="review-btn is-confirm"
-                                    disabled={isSaving}
-                                    onClick={() => void confirmOrder(order)}
-                                  >
-                                    {isSaving ? "保存…" : "确认"}
-                                  </button>
-                                ) : !isEditing ? (
-                                  <>
-                                    <span className="archived-tag">已归档</span>
-                                    <button
-                                      type="button"
-                                      className="review-btn is-edit"
-                                      onClick={() => startEditing(order.id)}
-                                    >
-                                      编辑
-                                    </button>
-                                  </>
-                                ) : (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="review-btn is-confirm"
-                                      disabled={isSaving}
-                                      onClick={() => void confirmOrder(order)}
-                                    >
-                                      {isSaving ? "保存…" : "确认"}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="review-btn is-reopen"
-                                      disabled={isSaving}
-                                      title="取消归档，移回待复盘"
-                                      onClick={() => void reopenOrder(order)}
-                                    >
-                                      退回
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              ) : null}
+              {!isCollapsed ? renderOrdersTable(session.rows, session.startDate) : null}
             </section>
           );
         })
       )}
     </div>
     {chartMounted ? (() => {
-      const activeEditing = !!(activeOrder && editingIds[activeOrder.id]);
+      const activeSyncPos = !!(activeOrder && shouldSyncPosition(activeOrder));
+      const activePosLegs = activeOrder ? positionOrders(activeOrder) : [];
+      const activeEditing = !!(
+        activeOrder &&
+        (activeSyncPos ? activePosLegs.some((l) => editingIds[l.id]) : editingIds[activeOrder.id])
+      );
       const activeLocked = !!(activeOrder && activeOrder.reviewed && !activeEditing);
       const activeSaving = !!(activeOrder && savingIds[activeOrder.id]);
       const activePrevVisible = activeOrder ? findPrevVisibleOrder(activeOrder.id) : undefined;
       const activeFallbackPrev = activeOrder ? prevBackgroundOrderById.get(activeOrder.id) : undefined;
       const activeHasPrevSource = !!(activePrevVisible || activeFallbackPrev);
+      const activeEfficiency = activeOrder ? analyzeOrderEfficiency(activeOrder) : null;
+      const activeShots = activeOrder
+        ? activeSyncPos
+          ? [...new Set(activePosLegs.flatMap((l) => l.screenshots ?? []))]
+          : activeOrder.screenshots ?? []
+        : [];
       return (
       <>
       {chartOpen ? (
@@ -1852,19 +2754,45 @@ export default function Journal({
                     {formatSignedMoney(activeOrder.profit)}
                   </span>
                 ) : null}
-                {positionOrders(activeOrder).length > 1 ? (
-                  <span className="muted">本头寸 {positionOrders(activeOrder).length} 笔</span>
+                {activePosLegs.length > 1 ? (
+                  <span className={activeSyncPos ? "pos-sync-badge" : "muted"}>
+                    {activeSyncPos
+                      ? `头寸联动 · 同步 ${activePosLegs.length} 笔`
+                      : `本头寸 ${activePosLegs.length} 笔`}
+                  </span>
                 ) : null}
                 <button
                   type="button"
                   disabled={activeLocked}
                   className={activeOrder.tradeStyle === "swing" ? "style-pill is-swing" : "style-pill is-scalp"}
-                  title={activeLocked ? "已归档，点击编辑后可修改" : "点击切换 Scalp / 波段"}
+                  title={activeLocked ? "已归档，点击编辑后可修改" : "点击切换 Scalp / 波段 (快捷键 S/W)"}
                   onClick={() => void toggleTradeStyle(activeOrder)}
                 >
                   {activeOrder.tradeStyle === "swing" ? "波段" : "Scalp"}
                 </button>
-                {activeLocked ? <span className="archived-tag">已归档</span> : null}
+                <button
+                  type="button"
+                  className={activeOrder.reviewGrade === "a_plus" ? "grade-btn is-aplus is-active" : "grade-btn is-aplus"}
+                  title="标为 ⭐ A+ 经典范例 (快捷键 A)"
+                  onClick={() => void toggleReviewGrade(activeOrder, "a_plus")}
+                >
+                  ⭐ A+
+                </button>
+                <button
+                  type="button"
+                  className={
+                    activeOrder.reviewGrade === "red_flag" ? "grade-btn is-redflag is-active" : "grade-btn is-redflag"
+                  }
+                  title="标为 🚩 红牌警示案例 (快捷键 R)"
+                  onClick={() => void toggleReviewGrade(activeOrder, "red_flag")}
+                >
+                  🚩 红牌
+                </button>
+                {activeLocked ? (
+                  <span className="archived-tag">
+                    {activeOrder.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                  </span>
+                ) : null}
               </>
             ) : (
               <span>图表</span>
@@ -1873,6 +2801,42 @@ export default function Journal({
           <div className="chart-drawer-actions">
             {activeOrder ? (
               <>
+                <button
+                  type="button"
+                  disabled={capturingShot}
+                  title="截取当前图表画面并保存到本地 (快捷键 C)"
+                  onClick={() => void captureChartScreenshot(activeOrder)}
+                >
+                  {capturingShot ? "截图中…" : "📷 截K线"}
+                </button>
+                <div className="shortcuts-anchor">
+                  <button
+                    type="button"
+                    aria-expanded={shortcutsOpen}
+                    title="查看复盘键盘快捷键"
+                    onClick={() => setShortcutsOpen((v) => !v)}
+                  >
+                    ? 快捷键
+                  </button>
+                  {shortcutsOpen ? (
+                    <div className="shortcuts-popover" role="dialog" aria-label="键盘快捷键说明">
+                      <div className="shortcuts-head">
+                        <span>复盘快捷键流</span>
+                        <button type="button" onClick={() => setShortcutsOpen(false)}>×</button>
+                      </div>
+                      <ul>
+                        <li><kbd>↓</kbd> / <kbd>J</kbd> <span>下一笔待复盘</span></li>
+                        <li><kbd>↑</kbd> / <kbd>K</kbd> <span>上一笔待复盘</span></li>
+                        <li><kbd>1</kbd> / <kbd>2</kbd> <span>设为顺势 / 逆势</span></li>
+                        <li><kbd>S</kbd> / <kbd>W</kbd> <span>切换 Scalp / 波段</span></li>
+                        <li><kbd>A</kbd> / <kbd>R</kbd> <span>标记 ⭐ A+ / 🚩 红牌</span></li>
+                        <li><kbd>C</kbd> <span>截取当前 K 线图</span></li>
+                        <li><kbd>⌘/Ctrl + Enter</kbd> <span>确认归档并跳下一笔</span></li>
+                        <li><kbd>Esc</kbd> <span>收起弹窗或抽屉</span></li>
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
                 <button type="button" onClick={() => setReviewPanelOpen((v) => !v)}>
                   {reviewPanelOpen ? "收起复盘" : "展开复盘"}
                 </button>
@@ -1913,6 +2877,31 @@ export default function Journal({
             <button type="button" onClick={() => setChartOpen(false)}>关闭</button>
           </div>
         </header>
+        {activeOrder && activeEfficiency ? (
+          <div className="drawer-efficiency-bar" aria-label="持仓效率与风险指标">
+            <span className="eff-metric">
+              持仓 <strong>{activeEfficiency.durationLabel}</strong>
+            </span>
+            <span className="eff-metric">
+              MAE <strong className="down">{activeEfficiency.maeMag != null ? `-$${activeEfficiency.maeMag.toFixed(2)}` : "—"}</strong>
+            </span>
+            <span className="eff-metric">
+              MFE <strong className="up">{activeEfficiency.mfeMag != null ? `+$${activeEfficiency.mfeMag.toFixed(2)}` : "—"}</strong>
+            </span>
+            {activeEfficiency.capturePct != null ? (
+              <span className="eff-metric">
+                盈利捕获 <strong>{activeEfficiency.capturePct}%</strong>
+              </span>
+            ) : null}
+            <div className="eff-alerts">
+              {activeEfficiency.alerts.map((alert) => (
+                <span key={alert.label} className={`eff-alert is-${alert.kind}`} title={alert.detail}>
+                  {alert.label}：{alert.detail}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <iframe
           ref={frameRef}
           title="这笔订单的图表"
@@ -2030,7 +3019,45 @@ export default function Journal({
               <Link href="/dictionary" className="drawer-dict-link">
                 维护字典 →
               </Link>
+              <button
+                type="button"
+                className="drawer-promote-btn"
+                disabled={promotingStudy}
+                title="将该笔复盘文字与 K 线截图一键沉淀到「学习资料库」"
+                onClick={() => void promoteOrderToStudy(activeOrder)}
+              >
+                {promotingStudy ? "沉淀中…" : "📚 沉淀学习库"}
+              </button>
             </div>
+
+            {activeShots.length > 0 ? (
+              <div className="drawer-screenshots-strip" aria-label="已保存 K 线截图">
+                <span className="drawer-dict-label">K 线截图</span>
+                <div className="drawer-shot-list">
+                  {activeShots.map((file) => (
+                    <div key={file} className="drawer-shot-thumb">
+                      <button
+                        type="button"
+                        className="drawer-shot-open"
+                        title="点击查看大图"
+                        onClick={() => setLightboxShot(file)}
+                      >
+                        <img src={`/api/screenshots/${encodeURIComponent(file)}`} alt={`#${activeOrder.tradeNumber} K 线截图`} />
+                      </button>
+                      <button
+                        type="button"
+                        className="drawer-shot-del"
+                        aria-label="删除截图"
+                        title="删除截图"
+                        onClick={() => void deleteOrderScreenshot(activeOrder, file)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
 
             <div className="drawer-notes-grid">
               <div className="drawer-field is-full">
@@ -2367,6 +3394,28 @@ export default function Journal({
         </div>
       );
     })() : null}
+    {lightboxShot ? (
+      <div
+        className="screenshot-lightbox"
+        role="dialog"
+        aria-label="K 线截图预览"
+        onClick={() => setLightboxShot(null)}
+      >
+        <div className="screenshot-lightbox-body" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className="screenshot-lightbox-close"
+            onClick={() => setLightboxShot(null)}
+          >
+            关闭 (Esc)
+          </button>
+          <img
+            src={`/api/screenshots/${encodeURIComponent(lightboxShot)}`}
+            alt="K 线图大图"
+          />
+        </div>
+      </div>
+    ) : null}
     </div>
   );
 }

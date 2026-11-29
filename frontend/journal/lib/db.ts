@@ -10,8 +10,18 @@ import {
   resolveItemAction,
   type OrderImportDecisions,
 } from "./importDiff";
+import { BREAKEVEN_PROFIT_THRESHOLD } from "./groupSessions";
 import { normalizeTrigger } from "./slashDict";
-import type { DictGroup, DictItem, Order, OrderRole, Side, TradeStyle, TrendAlignment } from "./types";
+import type {
+  DictGroup,
+  DictItem,
+  Order,
+  OrderRole,
+  ReviewGrade,
+  Side,
+  TradeStyle,
+  TrendAlignment,
+} from "./types";
 
 const VISIBLE_COLUMNS_KEY = "visible_columns";
 const DICT_SEEDED_KEY = "dict_seeded_v1";
@@ -105,6 +115,8 @@ const COLUMNS = [
   "trade_style",
   "trend_alignment",
   "reviewed",
+  "review_grade",
+  "screenshots",
   "custom_fields",
   "position_id",
   "linked_order_id",
@@ -162,6 +174,8 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       trade_style TEXT NOT NULL DEFAULT 'scalp',
       trend_alignment TEXT,
       reviewed INTEGER NOT NULL DEFAULT 0,
+      review_grade TEXT,
+      screenshots TEXT NOT NULL DEFAULT '[]',
       custom_fields TEXT NOT NULL DEFAULT '{}',
       position_id TEXT NOT NULL,
       linked_order_id TEXT,
@@ -241,6 +255,12 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       nextColumns.splice(styleIndex >= 0 ? styleIndex + 1 : 0, 0, "trendAlignment");
       setVisibleColumns(db, nextColumns);
     }
+  }
+  if (!tableColumns.some((column) => column.name === "review_grade")) {
+    db.exec("ALTER TABLE orders ADD COLUMN review_grade TEXT");
+  }
+  if (!tableColumns.some((column) => column.name === "screenshots")) {
+    db.exec("ALTER TABLE orders ADD COLUMN screenshots TEXT NOT NULL DEFAULT '[]'");
   }
   const paSeeded = db.prepare("SELECT value FROM settings WHERE key = ?").get(DICT_PA_SEEDED_V2_KEY) as
     | { value: string }
@@ -341,6 +361,22 @@ function parseCustomFields(raw: unknown): Record<string, string[]> {
   }
 }
 
+function parseScreenshots(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map((item) => String(item ?? "").trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
+function parseReviewGrade(raw: unknown): ReviewGrade | null {
+  if (raw === "a_plus" || raw === "red_flag" || raw === "skip_be") return raw;
+  return null;
+}
+
 function rowToOrder(row: Record<string, unknown>): Order {
   return {
     id: String(row.id),
@@ -377,6 +413,8 @@ function rowToOrder(row: Record<string, unknown>): Order {
         ? row.trend_alignment
         : null,
     reviewed: Boolean(Number(row.reviewed ?? 0)),
+    reviewGrade: parseReviewGrade(row.review_grade),
+    screenshots: parseScreenshots(row.screenshots),
     customFields: parseCustomFields(row.custom_fields),
     positionId: String(row.position_id),
     linkedOrderId: row.linked_order_id == null ? null : String(row.linked_order_id),
@@ -410,6 +448,8 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
       column !== "trade_style" &&
       column !== "trend_alignment" &&
       column !== "reviewed" &&
+      column !== "review_grade" &&
+      column !== "screenshots" &&
       column !== "custom_fields",
   )
     .map((column) => `${column} = excluded.${column}`)
@@ -458,6 +498,8 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
         order.tradeStyle,
         order.trendAlignment,
         order.reviewed ? 1 : 0,
+        order.reviewGrade ?? null,
+        JSON.stringify(order.screenshots ?? []),
         JSON.stringify(order.customFields ?? {}),
         order.positionId,
         order.linkedOrderId,
@@ -713,6 +755,8 @@ export function commitOrderImport(
         inc.tradeStyle,
         inc.trendAlignment,
         inc.reviewed ? 1 : 0,
+        inc.reviewGrade ?? null,
+        JSON.stringify(inc.screenshots ?? []),
         JSON.stringify(inc.customFields ?? {}),
         positionId,
         linkedOrderId,
@@ -769,10 +813,12 @@ export interface OrderPatch {
   tradeStyle?: TradeStyle;
   trendAlignment?: TrendAlignment | null;
   reviewed?: boolean;
+  reviewGrade?: ReviewGrade | null;
+  screenshots?: string[];
   customFields?: Record<string, string[]>;
 }
 
-export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Order | null {
+function buildOrderPatchSql(patch: OrderPatch): { sets: string[]; values: (string | number | null)[] } | null {
   const sets: string[] = [];
   const values: (string | number | null)[] = [];
   if (patch.background !== undefined) {
@@ -799,6 +845,14 @@ export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Or
     sets.push("reviewed = ?");
     values.push(patch.reviewed ? 1 : 0);
   }
+  if (patch.reviewGrade !== undefined) {
+    sets.push("review_grade = ?");
+    values.push(patch.reviewGrade);
+  }
+  if (patch.screenshots !== undefined) {
+    sets.push("screenshots = ?");
+    values.push(JSON.stringify([...new Set(patch.screenshots.map((s) => s.trim()).filter(Boolean))]));
+  }
   if (patch.customFields !== undefined) {
     sets.push("custom_fields = ?");
     values.push(JSON.stringify(patch.customFields));
@@ -806,12 +860,79 @@ export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Or
   if (sets.length === 0) return null;
   sets.push("updated_at = ?");
   values.push(new Date().toISOString());
-  values.push(id);
+  return { sets, values };
+}
 
-  const result = db.prepare(`UPDATE orders SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+export function updateOrder(db: DatabaseSync, id: string, patch: OrderPatch): Order | null {
+  const built = buildOrderPatchSql(patch);
+  if (!built) return null;
+  const result = db.prepare(`UPDATE orders SET ${built.sets.join(", ")} WHERE id = ?`).run(...built.values, id);
   if (Number(result.changes) === 0) return null;
   const row = db.prepare("SELECT * FROM orders WHERE id = ?").get(id) as Record<string, unknown> | undefined;
   return row ? rowToOrder(row) : null;
+}
+
+export function listOrdersByPositionId(db: DatabaseSync, positionId: string): Order[] {
+  const rows = db.prepare(
+    "SELECT * FROM orders WHERE position_id = ? ORDER BY entry_time, trade_number",
+  ).all(positionId) as Record<string, unknown>[];
+  return rows.map(rowToOrder);
+}
+
+export function updatePositionOrders(db: DatabaseSync, positionId: string, patch: OrderPatch): Order[] {
+  const built = buildOrderPatchSql(patch);
+  if (!built) return [];
+  db.exec("BEGIN");
+  try {
+    const result = db.prepare(`UPDATE orders SET ${built.sets.join(", ")} WHERE position_id = ?`).run(
+      ...built.values,
+      positionId,
+    );
+    db.exec("COMMIT");
+    if (Number(result.changes) === 0) return [];
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return listOrdersByPositionId(db, positionId);
+}
+
+export function batchSkipBreakevenOrders(
+  db: DatabaseSync,
+  ids: string[],
+  note = "微幅打平快速归档跳过",
+): Order[] {
+  const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  const now = new Date().toISOString();
+  const selectStmt = db.prepare("SELECT * FROM orders WHERE id = ?");
+  const updateStmt = db.prepare(
+    `UPDATE orders
+     SET reviewed = 1,
+         review_grade = 'skip_be',
+         improvement = CASE WHEN TRIM(improvement) = '' THEN ? ELSE improvement END,
+         updated_at = ?
+     WHERE id = ?`,
+  );
+  const updated: Order[] = [];
+  db.exec("BEGIN");
+  try {
+    for (const id of uniqueIds) {
+      const row = selectStmt.get(id) as Record<string, unknown> | undefined;
+      if (!row) continue;
+      const order = rowToOrder(row);
+      if (order.reviewed) continue;
+      if (order.profit == null || Math.abs(order.profit) >= BREAKEVEN_PROFIT_THRESHOLD) continue;
+      updateStmt.run(note, now, id);
+      const refreshed = selectStmt.get(id) as Record<string, unknown> | undefined;
+      if (refreshed) updated.push(rowToOrder(refreshed));
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return updated;
 }
 
 export function updateNotes(db: DatabaseSync, id: string, description: string, improvement: string): Order | null {

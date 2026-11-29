@@ -240,6 +240,8 @@ export function rowsToOrders(rows: unknown[][]): Order[] {
         tradeStyle: "scalp",
         trendAlignment: null,
         reviewed: false,
+        reviewGrade: null,
+        screenshots: [],
         customFields: {},
         positionId: "",
         linkedOrderId: null,
