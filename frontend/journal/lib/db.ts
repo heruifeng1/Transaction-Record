@@ -15,9 +15,16 @@ import { normalizeTrigger } from "./slashDict";
 import type {
   DictGroup,
   DictItem,
+  MistakeKind,
   Order,
   OrderRole,
+  OrderSource,
   ReviewGrade,
+  ReviewWindow,
+  ReviewWindowOrderLink,
+  ReviewWindowOrderMark,
+  ReviewWindowSummary,
+  ReviewMistake,
   Side,
   TradeStyle,
   TrendAlignment,
@@ -120,6 +127,11 @@ const COLUMNS = [
   "custom_fields",
   "position_id",
   "linked_order_id",
+  "source",
+  "stop_price",
+  "take_profit_price",
+  "profit_inferred",
+  "time_is_approximate",
   "updated_at",
 ] as const;
 
@@ -179,8 +191,40 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       custom_fields TEXT NOT NULL DEFAULT '{}',
       position_id TEXT NOT NULL,
       linked_order_id TEXT,
+      source TEXT NOT NULL DEFAULT 'live',
+      stop_price REAL,
+      take_profit_price REAL,
+      profit_inferred REAL,
+      time_is_approximate INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     )
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS review_windows (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      start_time TEXT NOT NULL,
+      end_time TEXT NOT NULL,
+      market_narrative TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS review_mistakes (
+      id TEXT PRIMARY KEY,
+      window_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (window_id) REFERENCES review_windows(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS review_window_orders (
+      window_id TEXT NOT NULL,
+      order_id TEXT NOT NULL,
+      mark TEXT NOT NULL,
+      PRIMARY KEY (window_id, order_id),
+      FOREIGN KEY (window_id) REFERENCES review_windows(id) ON DELETE CASCADE,
+      FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+    );
   `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
@@ -261,6 +305,21 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
   }
   if (!tableColumns.some((column) => column.name === "screenshots")) {
     db.exec("ALTER TABLE orders ADD COLUMN screenshots TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!tableColumns.some((column) => column.name === "source")) {
+    db.exec("ALTER TABLE orders ADD COLUMN source TEXT NOT NULL DEFAULT 'live'");
+  }
+  if (!tableColumns.some((column) => column.name === "stop_price")) {
+    db.exec("ALTER TABLE orders ADD COLUMN stop_price REAL");
+  }
+  if (!tableColumns.some((column) => column.name === "take_profit_price")) {
+    db.exec("ALTER TABLE orders ADD COLUMN take_profit_price REAL");
+  }
+  if (!tableColumns.some((column) => column.name === "profit_inferred")) {
+    db.exec("ALTER TABLE orders ADD COLUMN profit_inferred REAL");
+  }
+  if (!tableColumns.some((column) => column.name === "time_is_approximate")) {
+    db.exec("ALTER TABLE orders ADD COLUMN time_is_approximate INTEGER NOT NULL DEFAULT 0");
   }
   const paSeeded = db.prepare("SELECT value FROM settings WHERE key = ?").get(DICT_PA_SEEDED_V2_KEY) as
     | { value: string }
@@ -377,6 +436,20 @@ function parseReviewGrade(raw: unknown): ReviewGrade | null {
   return null;
 }
 
+function parseOrderSource(raw: unknown): OrderSource {
+  if (raw === "backtest" || raw === "benchmark") return raw;
+  return "live";
+}
+
+function parseWindowMark(raw: unknown): ReviewWindowOrderMark {
+  if (raw === "benchmark" || raw === "ideal") return raw;
+  return "in_window";
+}
+
+function parseMistakeKind(raw: unknown): MistakeKind {
+  return raw === "psychology" ? "psychology" : "technical";
+}
+
 function rowToOrder(row: Record<string, unknown>): Order {
   return {
     id: String(row.id),
@@ -418,7 +491,59 @@ function rowToOrder(row: Record<string, unknown>): Order {
     customFields: parseCustomFields(row.custom_fields),
     positionId: String(row.position_id),
     linkedOrderId: row.linked_order_id == null ? null : String(row.linked_order_id),
+    source: parseOrderSource(row.source),
+    stopPrice: numberOrNull(row.stop_price),
+    takeProfitPrice: numberOrNull(row.take_profit_price),
+    profitInferred: numberOrNull(row.profit_inferred),
+    timeIsApproximate: Boolean(Number(row.time_is_approximate ?? 0)),
   };
+}
+
+function orderBindValues(order: Order, now: string): (string | number | bigint | null)[] {
+  return [
+    order.id,
+    order.tradeNumber,
+    order.symbol,
+    order.account,
+    order.strategy,
+    order.side,
+    order.quantity,
+    order.entryPrice,
+    order.exitPrice,
+    order.entryTime,
+    order.exitTime,
+    order.entryName,
+    order.exitName,
+    order.profit,
+    order.cumulativeNet,
+    order.commission,
+    order.clearingFee,
+    order.exchangeFee,
+    order.ipFee,
+    order.nfaFee,
+    order.mae,
+    order.mfe,
+    order.etd,
+    order.bars,
+    order.background,
+    order.description,
+    order.improvement,
+    order.role,
+    order.tradeStyle,
+    order.trendAlignment,
+    order.reviewed ? 1 : 0,
+    order.reviewGrade ?? null,
+    JSON.stringify(order.screenshots ?? []),
+    JSON.stringify(order.customFields ?? {}),
+    order.positionId,
+    order.linkedOrderId,
+    order.source ?? "live",
+    order.stopPrice ?? null,
+    order.takeProfitPrice ?? null,
+    order.profitInferred ?? null,
+    order.timeIsApproximate ? 1 : 0,
+    now,
+  ];
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -450,7 +575,12 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
       column !== "reviewed" &&
       column !== "review_grade" &&
       column !== "screenshots" &&
-      column !== "custom_fields",
+      column !== "custom_fields" &&
+      column !== "source" &&
+      column !== "stop_price" &&
+      column !== "take_profit_price" &&
+      column !== "profit_inferred" &&
+      column !== "time_is_approximate",
   )
     .map((column) => `${column} = excluded.${column}`)
     .join(", ");
@@ -466,45 +596,7 @@ export function importOrders(db: DatabaseSync, orders: Order[]): ImportResult {
     for (const order of orders) {
       if (existing.has(order.id)) updated += 1;
       else inserted += 1;
-      statement.run(
-        order.id,
-        order.tradeNumber,
-        order.symbol,
-        order.account,
-        order.strategy,
-        order.side,
-        order.quantity,
-        order.entryPrice,
-        order.exitPrice,
-        order.entryTime,
-        order.exitTime,
-        order.entryName,
-        order.exitName,
-        order.profit,
-        order.cumulativeNet,
-        order.commission,
-        order.clearingFee,
-        order.exchangeFee,
-        order.ipFee,
-        order.nfaFee,
-        order.mae,
-        order.mfe,
-        order.etd,
-        order.bars,
-        order.background,
-        order.description,
-        order.improvement,
-        order.role,
-        order.tradeStyle,
-        order.trendAlignment,
-        order.reviewed ? 1 : 0,
-        order.reviewGrade ?? null,
-        JSON.stringify(order.screenshots ?? []),
-        JSON.stringify(order.customFields ?? {}),
-        order.positionId,
-        order.linkedOrderId,
-        now,
-      );
+      statement.run(...orderBindValues(order, now));
     }
     db.exec("COMMIT");
   } catch (error) {
@@ -724,43 +816,16 @@ export function commitOrderImport(
         }
       }
       insertStmt.run(
-        meta.id,
-        inc.tradeNumber,
-        inc.symbol,
-        inc.account,
-        inc.strategy,
-        inc.side,
-        inc.quantity,
-        inc.entryPrice,
-        inc.exitPrice,
-        inc.entryTime,
-        inc.exitTime,
-        inc.entryName,
-        inc.exitName,
-        inc.profit,
-        inc.cumulativeNet,
-        inc.commission,
-        inc.clearingFee,
-        inc.exchangeFee,
-        inc.ipFee,
-        inc.nfaFee,
-        inc.mae,
-        inc.mfe,
-        inc.etd,
-        inc.bars,
-        inc.background,
-        inc.description,
-        inc.improvement,
-        role,
-        inc.tradeStyle,
-        inc.trendAlignment,
-        inc.reviewed ? 1 : 0,
-        inc.reviewGrade ?? null,
-        JSON.stringify(inc.screenshots ?? []),
-        JSON.stringify(inc.customFields ?? {}),
-        positionId,
-        linkedOrderId,
-        now,
+        ...orderBindValues(
+          {
+            ...inc,
+            id: meta.id,
+            role,
+            positionId,
+            linkedOrderId,
+          },
+          now,
+        ),
       );
       inserted += 1;
       touchedPositions.add(positionId);
@@ -1107,4 +1172,317 @@ export function updateDictItem(
 export function deleteDictItem(db: DatabaseSync, id: string): boolean {
   const result = db.prepare("DELETE FROM dict_items WHERE id = ?").run(id);
   return Number(result.changes) > 0;
+}
+
+export function insertOrder(db: DatabaseSync, order: Order): Order {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO orders (${COLUMNS.join(", ")}) VALUES (${placeholders(COLUMNS.length)})`,
+  ).run(...orderBindValues(order, now));
+  const stored = getOrderById(db, order.id);
+  if (!stored) throw new Error("写入订单失败");
+  return stored;
+}
+
+function loadReviewMistakes(db: DatabaseSync, windowId: string): ReviewMistake[] {
+  const rows = db.prepare(
+    "SELECT id, window_id, kind, text, sort_order FROM review_mistakes WHERE window_id = ? ORDER BY sort_order, rowid",
+  ).all(windowId) as Record<string, unknown>[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    windowId: String(row.window_id),
+    kind: parseMistakeKind(row.kind),
+    text: String(row.text ?? ""),
+    sortOrder: Number(row.sort_order ?? 0),
+  }));
+}
+
+function loadReviewOrderLinks(db: DatabaseSync, windowId: string): ReviewWindowOrderLink[] {
+  const rows = db.prepare(
+    "SELECT window_id, order_id, mark FROM review_window_orders WHERE window_id = ?",
+  ).all(windowId) as Record<string, unknown>[];
+  return rows.map((row) => ({
+    windowId: String(row.window_id),
+    orderId: String(row.order_id),
+    mark: parseWindowMark(row.mark),
+  }));
+}
+
+function rowToReviewWindow(db: DatabaseSync, row: Record<string, unknown>): ReviewWindow {
+  const id = String(row.id);
+  return {
+    id,
+    title: String(row.title ?? ""),
+    startTime: String(row.start_time),
+    endTime: String(row.end_time),
+    marketNarrative: String(row.market_narrative ?? ""),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    mistakes: loadReviewMistakes(db, id),
+    orderLinks: loadReviewOrderLinks(db, id),
+  };
+}
+
+export function listReviewWindows(db = getDb()): ReviewWindowSummary[] {
+  const rows = db.prepare(
+    `SELECT
+       w.id, w.title, w.start_time, w.end_time, w.market_narrative, w.created_at, w.updated_at,
+       SUM(CASE WHEN o.mark = 'in_window' THEN 1 ELSE 0 END) AS live_count,
+       SUM(CASE WHEN o.mark IN ('benchmark', 'ideal') THEN 1 ELSE 0 END) AS benchmark_count,
+       SUM(CASE WHEN o.mark = 'ideal' THEN 1 ELSE 0 END) AS ideal_count,
+       (SELECT COUNT(*) FROM review_mistakes m WHERE m.window_id = w.id AND m.kind = 'technical') AS technical_count,
+       (SELECT COUNT(*) FROM review_mistakes m WHERE m.window_id = w.id AND m.kind = 'psychology') AS psychology_count
+     FROM review_windows w
+     LEFT JOIN review_window_orders o ON o.window_id = w.id
+     GROUP BY w.id
+     ORDER BY w.start_time DESC, w.created_at DESC`,
+  ).all() as Record<string, unknown>[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    title: String(row.title ?? ""),
+    startTime: String(row.start_time),
+    endTime: String(row.end_time),
+    marketNarrative: String(row.market_narrative ?? ""),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    liveCount: Number(row.live_count ?? 0),
+    benchmarkCount: Number(row.benchmark_count ?? 0),
+    idealCount: Number(row.ideal_count ?? 0),
+    technicalCount: Number(row.technical_count ?? 0),
+    psychologyCount: Number(row.psychology_count ?? 0),
+  }));
+}
+
+export function getReviewWindow(db: DatabaseSync, id: string): ReviewWindow | null {
+  const row = db.prepare("SELECT * FROM review_windows WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  return row ? rowToReviewWindow(db, row) : null;
+}
+
+export function createReviewWindow(
+  db: DatabaseSync,
+  input: {
+    title?: string;
+    startTime: string;
+    endTime: string;
+    marketNarrative?: string;
+    liveOrderIds?: string[];
+  },
+): ReviewWindow {
+  const id = `rw_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const now = new Date().toISOString();
+  const title = (input.title ?? "").trim() || `${input.startTime.slice(0, 16)} ~ ${input.endTime.slice(0, 16)}`;
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      "INSERT INTO review_windows (id, title, start_time, end_time, market_narrative, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(id, title, input.startTime, input.endTime, input.marketNarrative ?? "", now, now);
+    const linkStmt = db.prepare(
+      "INSERT INTO review_window_orders (window_id, order_id, mark) VALUES (?, ?, 'in_window')",
+    );
+    for (const orderId of input.liveOrderIds ?? []) {
+      if (!getOrderById(db, orderId)) continue;
+      linkStmt.run(id, orderId);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  const created = getReviewWindow(db, id);
+  if (!created) throw new Error("创建复盘窗失败");
+  return created;
+}
+
+export function updateReviewWindow(
+  db: DatabaseSync,
+  id: string,
+  patch: { title?: string; startTime?: string; endTime?: string; marketNarrative?: string },
+): ReviewWindow | null {
+  const sets: string[] = [];
+  const values: string[] = [];
+  if (patch.title !== undefined) {
+    sets.push("title = ?");
+    values.push(patch.title);
+  }
+  if (patch.startTime !== undefined) {
+    sets.push("start_time = ?");
+    values.push(patch.startTime);
+  }
+  if (patch.endTime !== undefined) {
+    sets.push("end_time = ?");
+    values.push(patch.endTime);
+  }
+  if (patch.marketNarrative !== undefined) {
+    sets.push("market_narrative = ?");
+    values.push(patch.marketNarrative);
+  }
+  if (sets.length === 0) return getReviewWindow(db, id);
+  sets.push("updated_at = ?");
+  values.push(new Date().toISOString());
+  const result = db.prepare(`UPDATE review_windows SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
+  if (Number(result.changes) === 0) return null;
+  return getReviewWindow(db, id);
+}
+
+export function deleteReviewWindow(db: DatabaseSync, id: string): boolean {
+  db.prepare("DELETE FROM review_mistakes WHERE window_id = ?").run(id);
+  db.prepare("DELETE FROM review_window_orders WHERE window_id = ?").run(id);
+  const result = db.prepare("DELETE FROM review_windows WHERE id = ?").run(id);
+  return Number(result.changes) > 0;
+}
+
+export function replaceReviewWindowLiveOrders(db: DatabaseSync, windowId: string, orderIds: string[]): ReviewWindow | null {
+  if (!getReviewWindow(db, windowId)) return null;
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM review_window_orders WHERE window_id = ? AND mark = 'in_window'").run(windowId);
+    const linkStmt = db.prepare(
+      "INSERT INTO review_window_orders (window_id, order_id, mark) VALUES (?, ?, 'in_window')",
+    );
+    for (const orderId of [...new Set(orderIds)]) {
+      if (!getOrderById(db, orderId)) continue;
+      linkStmt.run(windowId, orderId);
+    }
+    db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), windowId);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return getReviewWindow(db, windowId);
+}
+
+export function addReviewMistake(
+  db: DatabaseSync,
+  windowId: string,
+  kind: MistakeKind,
+  text: string,
+): ReviewMistake | null {
+  if (!getReviewWindow(db, windowId)) return null;
+  const clean = text.trim();
+  if (!clean) return null;
+  const maxRow = db.prepare(
+    "SELECT COALESCE(MAX(sort_order), -1) AS m FROM review_mistakes WHERE window_id = ?",
+  ).get(windowId) as { m: number };
+  const id = `rm_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const sortOrder = Number(maxRow?.m ?? -1) + 1;
+  db.prepare(
+    "INSERT INTO review_mistakes (id, window_id, kind, text, sort_order) VALUES (?, ?, ?, ?, ?)",
+  ).run(id, windowId, kind, clean, sortOrder);
+  db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), windowId);
+  return { id, windowId, kind, text: clean, sortOrder };
+}
+
+export function deleteReviewMistake(db: DatabaseSync, mistakeId: string): boolean {
+  const row = db.prepare("SELECT window_id FROM review_mistakes WHERE id = ?").get(mistakeId) as
+    | { window_id: string }
+    | undefined;
+  const result = db.prepare("DELETE FROM review_mistakes WHERE id = ?").run(mistakeId);
+  if (row && Number(result.changes) > 0) {
+    db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), row.window_id);
+  }
+  return Number(result.changes) > 0;
+}
+
+export function createBenchmarkOrder(
+  db: DatabaseSync,
+  input: {
+    symbol: string;
+    side: Side;
+    entryTime: string;
+    entryPrice: number;
+    takeProfitPrice: number;
+    stopPrice: number;
+    quantity?: number | null;
+    profitInferred?: number | null;
+    customFields?: Record<string, string[]>;
+    reviewGrade?: ReviewGrade | null;
+    description?: string;
+    windowId?: string;
+    ideal?: boolean;
+  },
+): Order {
+  const stamp = Date.now().toString(36);
+  const id = `benchmark::${stamp}::${input.symbol}`;
+  const order: Order = {
+    id,
+    tradeNumber: `B${stamp}`,
+    symbol: input.symbol,
+    account: "benchmark",
+    strategy: "",
+    side: input.side,
+    quantity: input.quantity ?? null,
+    entryPrice: input.entryPrice,
+    exitPrice: input.takeProfitPrice,
+    entryTime: input.entryTime,
+    exitTime: input.entryTime,
+    entryName: "标杆入场",
+    exitName: "标杆止盈",
+    profit: null,
+    cumulativeNet: null,
+    commission: null,
+    clearingFee: null,
+    exchangeFee: null,
+    ipFee: null,
+    nfaFee: null,
+    mae: null,
+    mfe: null,
+    etd: null,
+    bars: null,
+    background: "",
+    description: input.description ?? "",
+    improvement: "",
+    role: "open",
+    tradeStyle: "scalp",
+    trendAlignment: null,
+    reviewed: true,
+    reviewGrade: input.reviewGrade ?? "a_plus",
+    screenshots: [],
+    customFields: input.customFields ?? {},
+    positionId: `pos:${id}`,
+    linkedOrderId: null,
+    source: "benchmark",
+    stopPrice: input.stopPrice,
+    takeProfitPrice: input.takeProfitPrice,
+    profitInferred: input.profitInferred ?? null,
+    timeIsApproximate: true,
+  };
+  db.exec("BEGIN");
+  try {
+    insertOrder(db, order);
+    if (input.windowId) {
+      db.prepare(
+        "INSERT INTO review_window_orders (window_id, order_id, mark) VALUES (?, ?, ?)",
+      ).run(input.windowId, order.id, input.ideal ? "ideal" : "benchmark");
+      db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        input.windowId,
+      );
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return getOrderById(db, order.id)!;
+}
+
+export function unlinkReviewWindowOrder(db: DatabaseSync, windowId: string, orderId: string): ReviewWindow | null {
+  db.prepare("DELETE FROM review_window_orders WHERE window_id = ? AND order_id = ?").run(windowId, orderId);
+  db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), windowId);
+  return getReviewWindow(db, windowId);
+}
+
+export function setReviewWindowOrderMark(
+  db: DatabaseSync,
+  windowId: string,
+  orderId: string,
+  mark: ReviewWindowOrderMark,
+): ReviewWindow | null {
+  const result = db.prepare(
+    "UPDATE review_window_orders SET mark = ? WHERE window_id = ? AND order_id = ?",
+  ).run(mark, windowId, orderId);
+  if (Number(result.changes) === 0) return null;
+  db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), windowId);
+  return getReviewWindow(db, windowId);
 }

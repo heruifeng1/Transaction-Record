@@ -1,6 +1,7 @@
 import { analyzeOrderEfficiency } from "./efficiency";
 import { BREAKEVEN_PROFIT_THRESHOLD, rootSymbol, summarizeWinRate } from "./groupSessions";
-import type { DictGroup, Order } from "./types";
+import { computeSetupProficiency, proficiencyFromCount, type SetupProficiency } from "./proficiency";
+import { ENTRY_SETUP_GROUP_ID, type DictGroup, type Order, type ProficiencyTone } from "./types";
 
 export interface BucketStat {
   key: string;
@@ -15,6 +16,8 @@ export interface BucketStat {
   grossProfit: number;
   grossLoss: number;
   profitFactor: number | null;
+  proficiency?: ProficiencyTone;
+  proficiencyCount?: number;
 }
 
 export interface DictGroupAnalytics {
@@ -69,6 +72,7 @@ export interface JournalAnalytics {
   bySymbol: BucketStat[];
   byTimePeriod: BucketStat[];
   byDictGroup: DictGroupAnalytics[];
+  setupProficiency: SetupProficiency[];
   topBleedingFailures: {
     groupName: string;
     buckets: BucketStat[];
@@ -129,6 +133,7 @@ function timePeriodBucket(isoTime: string): { key: string; label: string; sort: 
 
 export function filterOrdersForAnalytics(orders: Order[], options: JournalAnalyticsOptions = {}): Order[] {
   return orders.filter((order) => {
+    if (order.source === "benchmark") return false;
     if (options.onlyReviewed && !order.reviewed) return false;
     if (options.account && order.account !== options.account) return false;
     if (options.symbol && rootSymbol(order.symbol) !== options.symbol) return false;
@@ -240,7 +245,15 @@ export function computeJournalAnalytics(
     }
     const isFailure = group.id === "failure_reason" || group.name.includes("失败");
     const buckets = [...labelMap.entries()]
-      .map(([tag, list]) => buildBucketStat(tag, tag, list))
+      .map(([tag, list]) => {
+        const stat = buildBucketStat(tag, tag, list);
+        if (group.id === ENTRY_SETUP_GROUP_ID) {
+          const allTagged = orders.filter((order) => ((order.customFields ?? {})[ENTRY_SETUP_GROUP_ID] ?? []).includes(tag));
+          stat.proficiencyCount = allTagged.length;
+          stat.proficiency = proficiencyFromCount(allTagged.length);
+        }
+        return stat;
+      })
       .sort((a, b) => (isFailure ? a.netProfit - b.netProfit : b.netProfit - a.netProfit));
 
     return {
@@ -360,5 +373,6 @@ export function computeJournalAnalytics(
       cleanExecCount,
     },
     equityCurve,
+    setupProficiency: computeSetupProficiency(orders),
   };
 }

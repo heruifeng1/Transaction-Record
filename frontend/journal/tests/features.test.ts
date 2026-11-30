@@ -5,7 +5,7 @@ import { computeJournalAnalytics } from "../lib/analytics";
 import { analyzeOrderEfficiency } from "../lib/efficiency";
 import { groupOrdersByPosition } from "../lib/groupSessions";
 import { resolveScreenshotPath, saveOrderScreenshot } from "../lib/screenshots";
-import type { DictGroup, Order } from "../lib/types";
+import { defaultOrderSourceFields, type DictGroup, type Order } from "../lib/types";
 import { generateWeeklyReportMarkdown, listAvailableWeeks } from "../lib/weeklyReport";
 
 function makeOrder(partial: Partial<Order> & { tradeNumber: string }): Order {
@@ -47,6 +47,7 @@ function makeOrder(partial: Partial<Order> & { tradeNumber: string }): Order {
     customFields: {},
     positionId: `pos:${partial.tradeNumber}`,
     linkedOrderId: null,
+    ...defaultOrderSourceFields(),
     ...partial,
   };
 }

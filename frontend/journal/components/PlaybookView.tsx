@@ -6,7 +6,7 @@ import { analyzeOrderEfficiency } from "@/lib/efficiency";
 import { rootSymbol } from "@/lib/groupSessions";
 import type { DictGroup, Order } from "@/lib/types";
 
-type PlaybookTab = "all" | "a_plus" | "red_flag" | "screenshots";
+type PlaybookTab = "all" | "a_plus" | "red_flag" | "screenshots" | "benchmark";
 
 function signedMoney(value: number | null): string {
   if (value == null) return "—";
@@ -35,7 +35,7 @@ export default function PlaybookView({
       .filter((o) => {
         const hasGrade = o.reviewGrade === "a_plus" || o.reviewGrade === "red_flag";
         const hasShot = (o.screenshots?.length ?? 0) > 0;
-        return hasGrade || hasShot;
+        return hasGrade || hasShot || o.source === "benchmark";
       })
       .sort((a, b) => b.entryTime.localeCompare(a.entryTime));
   }, [orders]);
@@ -44,12 +44,17 @@ export default function PlaybookView({
     let aPlus = 0;
     let redFlag = 0;
     let withShots = 0;
+    let benchmark = 0;
     for (const o of featuredOrders) {
+      if (o.source === "benchmark") {
+        benchmark += 1;
+        continue;
+      }
       if (o.reviewGrade === "a_plus") aPlus += 1;
       if (o.reviewGrade === "red_flag") redFlag += 1;
       if ((o.screenshots?.length ?? 0) > 0) withShots += 1;
     }
-    return { all: featuredOrders.length, aPlus, redFlag, withShots };
+    return { all: featuredOrders.length, aPlus, redFlag, withShots, benchmark };
   }, [featuredOrders]);
 
   const symbols = useMemo(
@@ -60,9 +65,10 @@ export default function PlaybookView({
   const visibleOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
     return featuredOrders.filter((o) => {
-      if (tab === "a_plus" && o.reviewGrade !== "a_plus") return false;
-      if (tab === "red_flag" && o.reviewGrade !== "red_flag") return false;
+      if (tab === "a_plus" && (o.source === "benchmark" || o.reviewGrade !== "a_plus")) return false;
+      if (tab === "red_flag" && (o.source === "benchmark" || o.reviewGrade !== "red_flag")) return false;
       if (tab === "screenshots" && (o.screenshots?.length ?? 0) === 0) return false;
+      if (tab === "benchmark" && o.source !== "benchmark") return false;
       if (symbolFilter && rootSymbol(o.symbol) !== symbolFilter) return false;
       if (!q) return true;
       const tags = dictGroups.flatMap((g) => (o.customFields ?? {})[g.id] ?? []).join(" ");
@@ -176,6 +182,14 @@ export default function PlaybookView({
           >
             <span>📷 含 K 线截图</span>
             <span className="review-tab-count">{counts.withShots}</span>
+          </button>
+          <button
+            type="button"
+            className={tab === "benchmark" ? "review-tab is-active" : "review-tab"}
+            onClick={() => setTab("benchmark")}
+          >
+            <span>标杆订单</span>
+            <span className="review-tab-count">{counts.benchmark}</span>
           </button>
         </div>
         {status || error ? (

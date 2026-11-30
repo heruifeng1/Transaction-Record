@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { computeJournalAnalytics, type BucketStat, type EquityPoint } from "@/lib/analytics";
 import { BREAKEVEN_PROFIT_THRESHOLD, rootSymbol } from "@/lib/groupSessions";
+import { proficiencyLabel } from "@/lib/proficiency";
 import type { DictGroup, Order } from "@/lib/types";
 import { generateWeeklyReportMarkdown, listAvailableWeeks } from "@/lib/weeklyReport";
 
@@ -113,6 +114,9 @@ function BucketTable({ title, subtitle, buckets }: { title: string; subtitle?: s
                   <span className="bucket-meta">
                     {b.count} 笔 · 胜率 {b.winRate != null ? `${b.winRate}%` : "—"} ({b.winCount}胜/{b.lossCount}负)
                     {b.profitFactor != null ? ` · PF ${b.profitFactor.toFixed(2)}` : ""}
+                    {b.proficiency
+                      ? ` · 熟练度 ${proficiencyLabel(b.proficiency)}（${b.proficiencyCount ?? 0}）`
+                      : ""}
                   </span>
                 </div>
                 <div className="bucket-bar-col">

@@ -1,5 +1,5 @@
 import * as XLSX from "xlsx";
-import { orderId, type Order, type Side } from "./types";
+import { defaultOrderSourceFields, orderId, type Order, type Side } from "./types";
 
 type Field = keyof Pick<
   Order,
@@ -245,6 +245,7 @@ export function rowsToOrders(rows: unknown[][]): Order[] {
         customFields: {},
         positionId: "",
         linkedOrderId: null,
+        ...defaultOrderSourceFields(),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "解析失败";

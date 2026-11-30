@@ -34,7 +34,7 @@ import { planOrderImport } from "../lib/importDiff";
 import { linkPositions } from "../lib/linkPositions";
 import { parseMoney, parseNinjaGrid } from "../lib/parseNinja";
 import { buildOrders } from "../lib/orders";
-import type { Order } from "../lib/types";
+import { defaultOrderSourceFields, type Order } from "../lib/types";
 
 const SAMPLE = path.resolve(
   "/Users/heruifeng18512824682/learn/indicator/NinjaTrader Grid 2026-11-25 06-38 下午.xlsx",
@@ -80,6 +80,7 @@ function draft(
     customFields: {},
     positionId: "",
     linkedOrderId: null,
+    ...defaultOrderSourceFields(),
     ...partial,
   };
 }

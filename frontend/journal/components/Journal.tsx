@@ -24,6 +24,7 @@ import {
   toggleCustomFieldValue,
   type SlashMatch,
 } from "@/lib/slashDict";
+import { chartTrade } from "@/lib/chartTrade";
 import type { DictGroup, DictItem, Order, ReviewGrade, TradeStyle, TrendAlignment } from "@/lib/types";
 import ImportConflictModal, {
   type ImportModalState,
@@ -77,28 +78,6 @@ function formatTime(value: string): string {
 
 function sideLabel(side: Order["side"]): string {
   return side === "long" ? "多头" : "空头";
-}
-
-function tradeEpoch(value: string): number {
-  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value);
-  if (hasZone) return Date.parse(value);
-  // 成交单时间按图表时区（北京时间）理解。当成 UTC 会在图上晚 8 小时，01:03 会落到 09:03。
-  return Date.parse(`${value}+08:00`);
-}
-
-function chartTrade(order: Order) {
-  return {
-    symbol: order.symbol,
-    side: order.side,
-    tradeNumber: order.tradeNumber,
-    quantity: order.quantity,
-    role: order.role,
-    entryTime: tradeEpoch(order.entryTime),
-    exitTime: tradeEpoch(order.exitTime),
-    entryPrice: order.entryPrice,
-    exitPrice: order.exitPrice,
-    pnl: order.profit,
-  };
 }
 
 const COLUMNS = JOURNAL_COLUMNS;
@@ -357,7 +336,7 @@ export default function Journal({
   function postTrade(order: Order) {
     const frame = frameRef.current?.contentWindow;
     if (!frame) return;
-    const trades = positionOrders(order).map(chartTrade);
+    const trades = positionOrders(order).map((item) => chartTrade(item));
     frame.postMessage(
       { type: "journal:focus-order", trade: trades[0] ?? chartTrade(order), trades },
       window.location.origin,

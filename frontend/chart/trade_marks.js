@@ -244,12 +244,18 @@
     keep(chart, gen, chart.createShape({ time: timeSec, price: price }, opts), opts.overrides, true);
   }
 
-  function addLine(chart, gen, entryTime, entryPrice, exitTime, exitPrice, color) {
+  function proficiencyStroke(tone) {
+    if (tone === "black") return { color: "#ffffff", width: 2 };
+    if (tone === "gray") return { color: "#9ca3af", width: 1 };
+    return { color: "rgba(245,245,245,0.45)", width: 1 };
+  }
+
+  function addLine(chart, gen, entryTime, entryPrice, exitTime, exitPrice, color, width) {
     if (entryTime === exitTime && entryPrice === exitPrice) return;
     var opts = baseOptions({
       linecolor: color,
       linestyle: 2,
-      linewidth: 1,
+      linewidth: width || 1,
       extendLeft: false,
       extendRight: false,
       showAngle: false,
@@ -275,15 +281,21 @@
     var entryTime = toSec(trade.entryTime);
     var exitTime = toSec(trade.exitTime);
     var entryPrice = Number(trade.entryPrice);
+    var isBenchmark = String(trade.source || "") === "benchmark";
+    var tp = Number(trade.takeProfitPrice);
+    var sl = Number(trade.stopPrice);
     var exitPrice = Number(trade.exitPrice);
-    if (entryTime == null || exitTime == null) return null;
+    if (isBenchmark && isFinite(tp)) exitPrice = tp;
+    if (entryTime == null) return null;
+    if (exitTime == null) exitTime = entryTime;
     if (!isFinite(entryPrice) || !isFinite(exitPrice)) return null;
     entryTime = snapTime(chart, entryTime);
     exitTime = snapTime(chart, exitTime);
     var longSide = isLong(trade);
     var pnl = trade.pnl != null && trade.pnl !== "" ? Number(trade.pnl) : NaN;
-    var lineColor = FLAT_COLOR;
-    if (isFinite(pnl)) {
+    var stroke = isBenchmark ? proficiencyStroke(trade.proficiency) : null;
+    var lineColor = stroke ? stroke.color : FLAT_COLOR;
+    if (!stroke && isFinite(pnl)) {
       if (pnl > 0) lineColor = WIN_COLOR;
       else if (pnl < 0) lineColor = LOSS_COLOR;
     }
@@ -292,6 +304,9 @@
       entryPrice: entryPrice,
       exitTime: exitTime,
       exitPrice: exitPrice,
+      stopPrice: isFinite(sl) ? sl : null,
+      isBenchmark: isBenchmark,
+      lineWidth: stroke ? stroke.width : 1,
       buyTime: longSide ? entryTime : exitTime,
       buyPrice: longSide ? entryPrice : exitPrice,
       sellTime: longSide ? exitTime : entryTime,
@@ -316,7 +331,10 @@
     (trades || []).forEach(function (trade) {
       var leg = trade && legs(chart, trade);
       if (!leg) return;
-      addLine(chart, gen, leg.entryTime, leg.entryPrice, leg.exitTime, leg.exitPrice, leg.lineColor);
+      addLine(chart, gen, leg.entryTime, leg.entryPrice, leg.exitTime, leg.exitPrice, leg.lineColor, leg.lineWidth);
+      if (leg.isBenchmark && leg.stopPrice != null) {
+        addLine(chart, gen, leg.entryTime, leg.entryPrice, leg.exitTime, leg.stopPrice, "#ef5350", 1);
+      }
       pushArrow(leg.buyTime, leg.buyPrice, true, BUY_COLOR);
       pushArrow(leg.sellTime, leg.sellPrice, false, SELL_COLOR);
     });
