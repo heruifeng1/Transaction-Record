@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { formatAccountOptionLabel } from "@/lib/accounts";
 import { computeJournalAnalytics, type BucketStat, type EquityPoint } from "@/lib/analytics";
 import { BREAKEVEN_PROFIT_THRESHOLD, rootSymbol } from "@/lib/groupSessions";
 import { proficiencyLabel } from "@/lib/proficiency";
-import type { DictGroup, Order } from "@/lib/types";
+import type { AccountProfile, DictGroup, Order } from "@/lib/types";
 import { generateWeeklyReportMarkdown, listAvailableWeeks } from "@/lib/weeklyReport";
 
 function signedMoney(value: number | null): string {
@@ -140,10 +141,17 @@ function BucketTable({ title, subtitle, buckets }: { title: string; subtitle?: s
 export default function AnalyticsDashboard({
   initialOrders,
   dictGroups,
+  accountProfiles = [],
 }: {
   initialOrders: Order[];
   dictGroups: DictGroup[];
+  accountProfiles?: AccountProfile[];
 }) {
+  const profileMap = useMemo(() => {
+    const map: Record<string, AccountProfile> = {};
+    for (const p of accountProfiles) map[p.account] = p;
+    return map;
+  }, [accountProfiles]);
   const [onlyReviewed, setOnlyReviewed] = useState(false);
   const [accountFilter, setAccountFilter] = useState("");
   const [symbolFilter, setSymbolFilter] = useState("");
@@ -262,7 +270,7 @@ export default function AnalyticsDashboard({
             <option value="">全部账户</option>
             {accounts.map((acc) => (
               <option key={acc} value={acc}>
-                {acc}
+                {formatAccountOptionLabel(acc, profileMap[acc])}
               </option>
             ))}
           </select>

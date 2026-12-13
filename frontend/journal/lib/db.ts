@@ -10,9 +10,13 @@ import {
   resolveItemAction,
   type OrderImportDecisions,
 } from "./importDiff";
+import { isAccountStatus } from "./accounts";
 import { BREAKEVEN_PROFIT_THRESHOLD } from "./groupSessions";
+import { linkPositions } from "./linkPositions";
 import { normalizeTrigger } from "./slashDict";
 import type {
+  AccountProfile,
+  AccountStatus,
   DictGroup,
   DictItem,
   MistakeKind,
@@ -33,6 +37,7 @@ import type {
 const VISIBLE_COLUMNS_KEY = "visible_columns";
 const DICT_SEEDED_KEY = "dict_seeded_v1";
 const DICT_PA_SEEDED_V2_KEY = "dict_pa_seeded_v2";
+const ROLE_REVERSE_BACKFILLED_V1_KEY = "role_reverse_backfilled_v1";
 const DICT_PHASE_MULTI_V3_KEY = "dict_phase_multi_v3";
 
 const PRICE_ACTION_DICT_SEEDS = [
@@ -225,6 +230,15 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       FOREIGN KEY (window_id) REFERENCES review_windows(id) ON DELETE CASCADE,
       FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS account_profiles (
+      account TEXT PRIMARY KEY,
+      platform TEXT NOT NULL DEFAULT '',
+      account_type TEXT NOT NULL DEFAULT '',
+      account_size TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      note TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
   `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
@@ -390,6 +404,34 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
     db.prepare(
       "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     ).run(DICT_PHASE_MULTI_V3_KEY, "1");
+  }
+  const reverseBackfilled = db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .get(ROLE_REVERSE_BACKFILLED_V1_KEY) as { value: string } | undefined;
+  if (!reverseBackfilled) {
+    const existingRows = listOrders(db).filter((o) => o.source !== "benchmark");
+    const relinked = linkPositions(existingRows);
+    const byId = new Map(existingRows.map((o) => [o.id, o]));
+    const updateReverseStmt = db.prepare(
+      "UPDATE orders SET role = 'reverse', linked_order_id = ? WHERE id = ? AND role = 'open'",
+    );
+    db.exec("BEGIN");
+    try {
+      for (const order of relinked) {
+        if (order.role !== "reverse" || !order.linkedOrderId) continue;
+        const prev = byId.get(order.id);
+        if (prev && prev.role === "open") {
+          updateReverseStmt.run(order.linkedOrderId, order.id);
+        }
+      }
+      db.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(ROLE_REVERSE_BACKFILLED_V1_KEY, "1");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
   return db;
 }
@@ -1485,4 +1527,76 @@ export function setReviewWindowOrderMark(
   if (Number(result.changes) === 0) return null;
   db.prepare("UPDATE review_windows SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), windowId);
   return getReviewWindow(db, windowId);
+}
+
+
+function rowToAccountProfile(row: Record<string, unknown>): AccountProfile {
+  return {
+    account: String(row.account),
+    platform: String(row.platform ?? ""),
+    accountType: String(row.account_type ?? ""),
+    accountSize: String(row.account_size ?? ""),
+    status: isAccountStatus(row.status) ? row.status : "active",
+    note: String(row.note ?? ""),
+    updatedAt: String(row.updated_at ?? ""),
+  };
+}
+
+export function listAccountProfiles(db = getDb()): AccountProfile[] {
+  const rows = db
+    .prepare("SELECT * FROM account_profiles ORDER BY account")
+    .all() as Record<string, unknown>[];
+  return rows.map(rowToAccountProfile);
+}
+
+export function getAccountProfile(db: DatabaseSync, account: string): AccountProfile | null {
+  const row = db
+    .prepare("SELECT * FROM account_profiles WHERE account = ?")
+    .get(account) as Record<string, unknown> | undefined;
+  return row ? rowToAccountProfile(row) : null;
+}
+
+export function upsertAccountProfile(
+  db: DatabaseSync,
+  input: {
+    account: string;
+    platform?: string;
+    accountType?: string;
+    accountSize?: string;
+    status?: AccountStatus;
+    note?: string;
+  },
+): AccountProfile {
+  const cleanAccount = input.account.trim();
+  const existing = getAccountProfile(db, cleanAccount);
+  const now = new Date().toISOString();
+  const platform = input.platform !== undefined ? input.platform.trim() : (existing?.platform ?? "");
+  const accountType =
+    input.accountType !== undefined ? input.accountType.trim() : (existing?.accountType ?? "");
+  const accountSize =
+    input.accountSize !== undefined ? input.accountSize.trim() : (existing?.accountSize ?? "");
+  const status: AccountStatus =
+    input.status !== undefined && isAccountStatus(input.status)
+      ? input.status
+      : (existing?.status ?? "active");
+  const note = input.note !== undefined ? input.note.trim() : (existing?.note ?? "");
+
+  db.prepare(
+    `INSERT INTO account_profiles (account, platform, account_type, account_size, status, note, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(account) DO UPDATE SET
+       platform = excluded.platform,
+       account_type = excluded.account_type,
+       account_size = excluded.account_size,
+       status = excluded.status,
+       note = excluded.note,
+       updated_at = excluded.updated_at`,
+  ).run(cleanAccount, platform, accountType, accountSize, status, note, now);
+
+  return getAccountProfile(db, cleanAccount)!;
+}
+
+export function deleteAccountProfile(db: DatabaseSync, account: string): boolean {
+  const result = db.prepare("DELETE FROM account_profiles WHERE account = ?").run(account);
+  return Number(result.changes) > 0;
 }

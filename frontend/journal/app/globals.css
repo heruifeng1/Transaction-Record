@@ -3801,3 +3801,309 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ================= 反手模式 ================= */
+.reverse-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #c084fc;
+}
+
+.badge.badge-reverse {
+  background: rgba(192, 132, 252, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(192, 132, 252, 0.35);
+}
+
+.order-row.row-reverse td:first-child {
+  box-shadow: inset 3px 0 0 rgba(192, 132, 252, 0.7);
+}
+
+
+/* ================= 账户属性与状态标记 ================= */
+.account-profile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #171d2b;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.account-profile-btn:hover {
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.12);
+}
+
+.session-account {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-account-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.account-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(76, 141, 255, 0.14);
+  border: 1px solid rgba(76, 141, 255, 0.35);
+  color: #a9c7ff;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.account-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.account-tag-pill.is-mini,
+.account-status-pill.is-mini {
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+
+.account-status-pill.is-active,
+.account-status-btn.is-active.is-selected {
+  background: rgba(76, 141, 255, 0.16);
+  border-color: rgba(76, 141, 255, 0.45);
+  color: #93bcff;
+}
+
+.account-status-pill.is-passed,
+.account-status-btn.is-passed.is-selected {
+  background: rgba(61, 220, 151, 0.16);
+  border-color: rgba(61, 220, 151, 0.45);
+  color: #5ee6ad;
+}
+
+.account-status-pill.is-daily-loss,
+.account-status-btn.is-daily-loss.is-selected {
+  background: rgba(240, 180, 41, 0.16);
+  border-color: rgba(240, 180, 41, 0.45);
+  color: #f6cd6b;
+}
+
+.account-status-pill.is-blown,
+.account-status-btn.is-blown.is-selected {
+  background: rgba(255, 107, 107, 0.16);
+  border-color: rgba(255, 107, 107, 0.5);
+  color: #ff8787;
+}
+
+.account-status-pill.is-payout,
+.account-status-btn.is-payout.is-selected {
+  background: rgba(192, 132, 252, 0.16);
+  border-color: rgba(192, 132, 252, 0.5);
+  color: #d0a2ff;
+}
+
+.account-status-pill.is-paused,
+.account-status-btn.is-paused.is-selected {
+  background: rgba(139, 147, 167, 0.16);
+  border-color: rgba(139, 147, 167, 0.4);
+  color: #a9b1c4;
+}
+
+.account-modal {
+  width: min(760px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  background: #141925;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.account-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.account-modal-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.account-modal-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.account-modal-close {
+  border: 1px solid var(--line);
+  background: #1a2130;
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.account-modal-error {
+  margin: 10px 20px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(255, 107, 107, 0.14);
+  border: 1px solid rgba(255, 107, 107, 0.4);
+  color: #ff9c9c;
+  font-size: 12px;
+}
+
+.account-modal-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.account-modal-empty {
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.account-card {
+  background: #181e2c;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.account-card.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(76, 141, 255, 0.35);
+}
+
+.account-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.account-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.account-card-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.account-card-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.account-card-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.account-card-grid input,
+.account-note-input {
+  width: 100%;
+  background: #0f131d;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 9px;
+}
+
+.account-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.account-status-btn {
+  border: 1px solid var(--line);
+  background: #121723;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.account-status-btn:hover {
+  color: var(--text);
+  border-color: #46516b;
+}
+
+.account-card-foot {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.account-save-btn {
+  flex: 0 0 auto;
+  border: 1px solid rgba(76, 141, 255, 0.55);
+  background: rgba(76, 141, 255, 0.18);
+  color: #cfe0ff;
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.account-save-btn:hover:not(:disabled) {
+  background: rgba(76, 141, 255, 0.3);
+}
+
+@media (max-width: 640px) {
+  .account-card-grid {
+    grid-template-columns: 1fr;
+  }
+}

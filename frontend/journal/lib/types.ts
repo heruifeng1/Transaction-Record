@@ -1,5 +1,5 @@
 export type Side = "long" | "short";
-export type OrderRole = "open" | "add";
+export type OrderRole = "open" | "add" | "reverse";
 export type TradeStyle = "scalp" | "swing";
 export type TrendAlignment = "with_trend" | "counter_trend";
 export type ReviewGrade = "a_plus" | "red_flag" | "skip_be";
@@ -132,4 +132,16 @@ export interface DictGroup {
 
 export function orderId(account: string, tradeNumber: string, symbol: string): string {
   return `${account}::${tradeNumber}::${symbol}`;
+}
+
+export type AccountStatus = "active" | "passed" | "daily_loss" | "blown" | "payout" | "paused";
+
+export interface AccountProfile {
+  account: string;
+  platform: string;
+  accountType: string;
+  accountSize: string;
+  status: AccountStatus;
+  note: string;
+  updatedAt: string;
 }

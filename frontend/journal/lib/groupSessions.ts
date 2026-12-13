@@ -81,8 +81,26 @@ export function summarizeWinRate(
   };
 }
 
+const FUTURES_ROOTS = new Set([
+  "MES",
+  "MNQ",
+  "MYM",
+  "M2K",
+  "MGC",
+  "MCL",
+  "ES",
+  "NQ",
+  "YM",
+  "RTY",
+  "GC",
+  "CL",
+]);
+
 export function rootSymbol(symbol: string): string {
-  return symbol.trim().split(/[\s./:-]+/)[0]?.toUpperCase() || symbol;
+  const token = symbol.trim().split(/[\s./:-]+/)[0]?.toUpperCase() || symbol;
+  const stripped = token.replace(/[FGHJKMNQUVXZ]\d{1,2}$/, "");
+  if (stripped && FUTURES_ROOTS.has(stripped)) return stripped;
+  return token;
 }
 
 function sessionPeriod(isoTime: string): { full: string; short: string } {
@@ -400,7 +418,7 @@ export function groupOrdersByPosition(
       if (byExit !== 0) return byExit;
       return a.tradeNumber.localeCompare(b.tradeNumber, undefined, { numeric: true });
     });
-    const primaryOrder = legs.find((l) => l.role === "open") ?? legs[0];
+    const primaryOrder = legs.find((l) => l.role === "open" || l.role === "reverse") ?? legs[0];
     let profitSum = 0;
     let hasProfit = false;
     let qtySum = 0;

@@ -1,3 +1,4 @@
+import { rootSymbol } from "./groupSessions";
 import type { Order, TradeStyle } from "./types";
 
 export interface TradeStyleContext {
@@ -30,7 +31,7 @@ function parseEpochMs(value: string): number {
 }
 
 function scalpUnit(symbol: string, entryPrice: number | null): number {
-  const root = symbol.trim().split(/[\s./:-]+/)[0]?.toUpperCase() ?? "";
+  const root = rootSymbol(symbol);
   if (root && SCALP_UNITS[root] != null) return SCALP_UNITS[root];
   return Math.max(0.01, Math.abs(entryPrice ?? 0) * 0.001);
 }

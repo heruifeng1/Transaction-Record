@@ -24,8 +24,10 @@ import {
   toggleCustomFieldValue,
   type SlashMatch,
 } from "@/lib/slashDict";
+import { ACCOUNT_STATUS_META, formatAccountOptionLabel, formatAccountTag } from "@/lib/accounts";
 import { chartTrade } from "@/lib/chartTrade";
-import type { DictGroup, DictItem, Order, ReviewGrade, TradeStyle, TrendAlignment } from "@/lib/types";
+import type { AccountProfile, DictGroup, DictItem, Order, ReviewGrade, TradeStyle, TrendAlignment } from "@/lib/types";
+import AccountProfilesModal, { type AccountSummaryItem } from "./AccountProfilesModal";
 import ImportConflictModal, {
   type ImportModalState,
   type KlineBlockDecision,
@@ -106,14 +108,23 @@ export default function Journal({
   initialOrders,
   initialVisibleIds,
   initialDictGroups,
+  initialAccountProfiles = [],
 }: {
   initialOrders: Order[];
   initialVisibleIds: ColumnId[];
   initialDictGroups: DictGroup[];
+  initialAccountProfiles?: AccountProfile[];
 }) {
   const router = useRouter();
   const [orders, setOrders] = useState(initialOrders);
   const [dictGroups, setDictGroups] = useState(initialDictGroups);
+  const [accountProfiles, setAccountProfiles] = useState<Record<string, AccountProfile>>(() => {
+    const map: Record<string, AccountProfile> = {};
+    for (const p of initialAccountProfiles) map[p.account] = p;
+    return map;
+  });
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalFocus, setAccountModalFocus] = useState<string | undefined>(undefined);
   const [drafts, setDrafts] = useState<Record<string, Partial<Record<NoteField, string>>>>({});
   const [slashPopup, setSlashPopup] = useState<SlashPopupState | null>(null);
   const [openDictPicker, setOpenDictPicker] = useState<DictPickerState | null>(null);
@@ -382,6 +393,20 @@ export default function Journal({
     }
     return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [orders]);
+  const accountSummaries = useMemo<AccountSummaryItem[]>(() => {
+    const map = new Map<string, AccountSummaryItem>();
+    for (const order of orders) {
+      const name = order.account || "未填账户";
+      const cur = map.get(name) ?? { account: name, orderCount: 0, netProfit: 0 };
+      cur.orderCount += 1;
+      cur.netProfit += order.profit ?? 0;
+      map.set(name, cur);
+    }
+    for (const acc of Object.keys(accountProfiles)) {
+      if (!map.has(acc)) map.set(acc, { account: acc, orderCount: 0, netProfit: 0 });
+    }
+    return [...map.values()].sort((a, b) => a.account.localeCompare(b.account));
+  }, [orders, accountProfiles]);
   const selectedAccount = accounts.some(([name]) => name === account) ? account : "";
 
   const symbols = useMemo(() => {
@@ -1605,6 +1630,15 @@ export default function Journal({
               <span className="add-branch">
                 └ <span className="badge">加仓</span>
               </span>
+            ) : order.role === "reverse" ? (
+              <span className="reverse-branch">
+                ⇄ <span className="badge badge-reverse">反手</span>
+                {row.isMultiLeg ? (
+                  <span className="pos-summary-tag" title={`同头寸共 ${row.positionLegCount} 笔`}>
+                    {row.positionLegCount}笔 · {formatSignedMoney(row.positionProfit)}
+                  </span>
+                ) : null}
+              </span>
             ) : (
               <span>
                 开仓
@@ -1729,7 +1763,11 @@ export default function Journal({
       case "link":
         return (
           <td key={columnId} className="link">
-            {linked ? `开仓 #${linked.tradeNumber}` : ""}
+            {linked
+              ? order.role === "reverse"
+                ? `反手自 #${linked.tradeNumber}`
+                : `开仓 #${linked.tradeNumber}`
+              : ""}
           </td>
         );
       case "background":
@@ -1789,6 +1827,7 @@ export default function Journal({
                 row.isPositionStart ? "row-pos-start" : "",
                 row.positionStripe === 1 ? "row-pos-alt" : "",
                 row.isMultiLeg ? "row-multi-leg" : "",
+                order.role === "reverse" ? "row-reverse" : "",
               ]
                 .filter(Boolean)
                 .join(" ");
@@ -2158,7 +2197,7 @@ export default function Journal({
         <label className="file">
           <input
             type="file"
-            accept=".xlsx,.xls"
+            accept=".xlsx,.xls,.csv"
             disabled={busy}
             onChange={(event) => {
               const file = event.target.files?.[0];
@@ -2166,7 +2205,7 @@ export default function Journal({
               void onFile(file);
             }}
           />
-          <span>{busy ? "处理中…" : "上传成交 Excel"}</span>
+          <span>{busy ? "处理中…" : "上传成交 Excel/CSV"}</span>
         </label>
         <label className="file file-secondary">
           <input
@@ -2191,11 +2230,38 @@ export default function Journal({
             <option value="">全部（{orders.length}）</option>
             {accounts.map(([name, count]) => (
               <option key={name} value={name}>
-                {name}（{count}）
+                {formatAccountOptionLabel(name, accountProfiles[name], count)}
               </option>
             ))}
           </select>
         </label>
+        <button
+          type="button"
+          className="account-profile-btn"
+          title="标记各账户的平台、种类、大小与当前状态"
+          onClick={() => {
+            setAccountModalFocus(selectedAccount || undefined);
+            setAccountModalOpen(true);
+          }}
+        >
+          账户标记
+          {selectedAccount && accountProfiles[selectedAccount] ? (
+            <>
+              {formatAccountTag(accountProfiles[selectedAccount]) ? (
+                <span className="account-tag-pill is-mini">
+                  {formatAccountTag(accountProfiles[selectedAccount])}
+                </span>
+              ) : null}
+              <span
+                className={`account-status-pill is-mini ${
+                  ACCOUNT_STATUS_META[accountProfiles[selectedAccount].status].className
+                }`}
+              >
+                {ACCOUNT_STATUS_META[accountProfiles[selectedAccount].status].label}
+              </span>
+            </>
+          ) : null}
+        </button>
         <label className="account-filter is-compact">
           品种
           <select
@@ -2640,7 +2706,24 @@ export default function Journal({
                     </span>
                   ))}
                   {!selectedAccount ? (
-                    <span className="session-account">{session.accounts.join(" / ")}</span>
+                    <span className="session-account">
+                      {session.accounts.map((acc) => {
+                        const prof = accountProfiles[acc];
+                        const tag = formatAccountTag(prof);
+                        const meta = prof ? ACCOUNT_STATUS_META[prof.status] : null;
+                        return (
+                          <span key={acc} className="session-account-item">
+                            <span>{acc}</span>
+                            {tag ? <span className="account-tag-pill is-mini">{tag}</span> : null}
+                            {meta ? (
+                              <span className={`account-status-pill is-mini ${meta.className}`}>
+                                {meta.label}
+                              </span>
+                            ) : null}
+                          </span>
+                        );
+                      })}
+                    </span>
                   ) : null}
                 </div>
                 <div className="session-header-right">
@@ -3394,6 +3477,17 @@ export default function Journal({
           />
         </div>
       </div>
+    ) : null}
+    {accountModalOpen ? (
+      <AccountProfilesModal
+        accounts={accountSummaries}
+        profiles={accountProfiles}
+        focusAccount={accountModalFocus}
+        onSaved={(profile) => {
+          setAccountProfiles((prev) => ({ ...prev, [profile.account]: profile }));
+        }}
+        onClose={() => setAccountModalOpen(false)}
+      />
     ) : null}
     </div>
   );
