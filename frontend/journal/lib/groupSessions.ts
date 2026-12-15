@@ -459,6 +459,7 @@ export function groupOrdersByPosition(
       legs.find((l) => l.reviewGrade === "red_flag")?.reviewGrade ??
       legs.find((l) => l.reviewGrade === "a_plus")?.reviewGrade ??
       legs.find((l) => l.reviewGrade === "skip_be")?.reviewGrade ??
+      legs.find((l) => l.reviewGrade === "skip")?.reviewGrade ??
       null;
     const screenshots = [...new Set(legs.flatMap((l) => l.screenshots ?? []).filter(Boolean))];
 

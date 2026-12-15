@@ -40,7 +40,7 @@
     staticBase + "/pine_runtime.js?v=62",
     staticBase + "/pine_drawings.js?v=19",
     staticBase + "/pine_editor.js?v=14",
-    staticBase + "/trade_marks.js?v=12"
+    staticBase + "/trade_marks.js?v=14"
   ].forEach(function (src) {
     document.write('<script type="text/javascript" src="' + src + '\"><\/script>');
   });
@@ -144,10 +144,18 @@
   window.__tradeMarks = launchMarks;
   window.__pendingJournalTrade = null;
 
+  var JOURNAL_FUTURES_ROOTS = {
+    MES: true, MNQ: true, MYM: true, M2K: true, MGC: true, MCL: true,
+    ES: true, NQ: true, YM: true, RTY: true, GC: true, CL: true
+  };
+
   function journalSymbolRoot(raw) {
     var s = String(raw || "").trim();
     if (s.indexOf(":") >= 0) s = s.split(":")[1];
-    return s.split(/[\s.]+/)[0].toUpperCase();
+    var token = s.split(/[\s./:-]+/)[0].toUpperCase();
+    var stripped = token.replace(/[FGHJKMNQUVXZ]\d{1,2}$/, "");
+    if (stripped && JOURNAL_FUTURES_ROOTS[stripped]) return stripped;
+    return token;
   }
 
   function journalChartSymbol(raw) {
@@ -184,9 +192,18 @@
     } catch (eAuto) { /* ignore */ }
   }
 
+  var journalFocusSeq = 0;
+  var journalFocusFallbackTimer = 0;
+
   function focusJournalTrade(tradeOrTrades) {
     var trades = journalTrades(tradeOrTrades);
     if (!trades.length) return;
+    journalFocusSeq += 1;
+    var seq = journalFocusSeq;
+    if (journalFocusFallbackTimer) {
+      clearTimeout(journalFocusFallbackTimer);
+      journalFocusFallbackTimer = 0;
+    }
     var trade = trades[0];
     window.__tradeMarks = trades;
     var widget = window.tvWidget;
@@ -206,7 +223,14 @@
       return;
     }
     window.__pendingJournalTrade = null;
+    var drawn = false;
     function draw() {
+      if (seq !== journalFocusSeq || drawn) return;
+      drawn = true;
+      if (journalFocusFallbackTimer) {
+        clearTimeout(journalFocusFallbackTimer);
+        journalFocusFallbackTimer = 0;
+      }
       enableAutoScale(chart);
       if (window.TradeMarks && typeof window.TradeMarks.show === "function") {
         window.TradeMarks.show(chart, trades);
@@ -221,7 +245,7 @@
     var currentRoot = journalSymbolRoot(current);
     var needSymbol = !!(symbol && currentRoot !== root);
     var needRes = resolution !== "1";
-    // 切换品种或周期时先清掉旧标记，再用 widget.setSymbol 原子切换品种+1分钟周期。
+    // 切换品种或周期时先清掉旧标记，再用 widget.setSymbol 原子切换品种+1分钟周期，仅在切换就绪后绘制一次。
     if (needSymbol || needRes) {
       if (window.TradeMarks && typeof window.TradeMarks.clear === "function") {
         window.TradeMarks.clear(chart);
@@ -241,6 +265,8 @@
           try { chart.setResolution("1", { dataReady: draw }); } catch (eRes) { /* ignore */ }
         }
       }
+      journalFocusFallbackTimer = setTimeout(draw, 180);
+      return;
     }
     draw();
   }
@@ -250,6 +276,9 @@
     var data = event.data || {};
     if (data.type === "journal:focus-order") focusJournalTrade(data.trades && data.trades.length ? data.trades : data.trade);
     if (data.type === "journal:kline-updated") {
+      if (window.TradeMarks && typeof window.TradeMarks.invalidateCache === "function") {
+        window.TradeMarks.invalidateCache(data.symbol);
+      }
       var updatedRoot = journalSymbolRoot(data.symbol);
       var w = window.tvWidget;
       try {

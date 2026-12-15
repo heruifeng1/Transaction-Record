@@ -305,7 +305,13 @@ export default function DailyReviewView({
   async function saveFocusedOrder(archive: boolean) {
     const order = linkedOrders.find((item) => item.id === focusId);
     if (!order) return;
-    if (archive && order.source !== "benchmark" && noteDraft.reviewGrade !== "skip_be" && !noteDraft.trendAlignment) {
+    if (
+      archive &&
+      order.source !== "benchmark" &&
+      noteDraft.reviewGrade !== "skip_be" &&
+      noteDraft.reviewGrade !== "skip" &&
+      !noteDraft.trendAlignment
+    ) {
       setError("归档前先选顺势或逆势");
       return;
     }

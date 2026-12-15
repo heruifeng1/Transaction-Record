@@ -19,7 +19,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (!existing) return Response.json({ error: "找不到这笔订单" }, { status: 404 });
     const effectiveGrade = patch.reviewGrade !== undefined ? patch.reviewGrade : existing.reviewGrade;
     const effectiveTrend = patch.trendAlignment !== undefined ? patch.trendAlignment : existing.trendAlignment;
-    if (effectiveGrade !== "skip_be" && !effectiveTrend) {
+    if (effectiveGrade !== "skip_be" && effectiveGrade !== "skip" && !effectiveTrend) {
       return Response.json({ error: "复盘归档前必须先选择「顺势」或「逆势」" }, { status: 400 });
     }
   }

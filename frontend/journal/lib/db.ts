@@ -13,6 +13,7 @@ import {
 import { isAccountStatus } from "./accounts";
 import { BREAKEVEN_PROFIT_THRESHOLD } from "./groupSessions";
 import { linkPositions } from "./linkPositions";
+import { mergeSplitFillsDetailed } from "./mergeSplitFills";
 import { normalizeTrigger } from "./slashDict";
 import type {
   AccountProfile,
@@ -38,6 +39,7 @@ const VISIBLE_COLUMNS_KEY = "visible_columns";
 const DICT_SEEDED_KEY = "dict_seeded_v1";
 const DICT_PA_SEEDED_V2_KEY = "dict_pa_seeded_v2";
 const ROLE_REVERSE_BACKFILLED_V1_KEY = "role_reverse_backfilled_v1";
+const SPLIT_FILLS_MERGED_V1_KEY = "split_fills_merged_v1";
 const DICT_PHASE_MULTI_V3_KEY = "dict_phase_multi_v3";
 
 const PRICE_ACTION_DICT_SEEDS = [
@@ -433,6 +435,107 @@ export function openDatabase(filename = defaultDbPath()): DatabaseSync {
       throw error;
     }
   }
+  const splitFillsMerged = db
+    .prepare("SELECT value FROM settings WHERE key = ?")
+    .get(SPLIT_FILLS_MERGED_V1_KEY) as { value: string } | undefined;
+  if (!splitFillsMerged) {
+    const nonBenchmark = listOrders(db).filter((o) => o.source !== "benchmark");
+    const byId = new Map(nonBenchmark.map((o) => [o.id, o]));
+    const { orders: merged, mergedGroups } = mergeSplitFillsDetailed(nonBenchmark);
+    const relinked = mergedGroups.length > 0 ? linkPositions(merged) : [];
+    const mergedKeptIds = new Set(mergedGroups.map((g) => g.keptId));
+    const now = new Date().toISOString();
+
+    db.exec("BEGIN");
+    try {
+      if (mergedGroups.length > 0) {
+        const migrateWindowLinkStmt = db.prepare(
+          "INSERT OR IGNORE INTO review_window_orders (window_id, order_id, mark) SELECT window_id, ?, mark FROM review_window_orders WHERE order_id = ?",
+        );
+        const deleteOrderStmt = db.prepare("DELETE FROM orders WHERE id = ?");
+        const updateMergedStmt = db.prepare(
+          `UPDATE orders SET
+            quantity = ?, entry_price = ?, exit_price = ?, entry_time = ?, exit_time = ?,
+            entry_name = ?, exit_name = ?, strategy = ?, profit = ?, cumulative_net = ?,
+            commission = ?, clearing_fee = ?, exchange_fee = ?, ip_fee = ?, nfa_fee = ?,
+            mae = ?, mfe = ?, etd = ?, bars = ?, background = ?, description = ?, improvement = ?,
+            role = ?, trade_style = ?, trend_alignment = ?, reviewed = ?, review_grade = ?,
+            screenshots = ?, custom_fields = ?, position_id = ?, linked_order_id = ?,
+            time_is_approximate = ?, updated_at = ?
+           WHERE id = ?`,
+        );
+        const updateLinkStmt = db.prepare(
+          "UPDATE orders SET role = ?, position_id = ?, linked_order_id = ?, updated_at = ? WHERE id = ?",
+        );
+
+        for (const group of mergedGroups) {
+          for (const removedId of group.removedIds) {
+            migrateWindowLinkStmt.run(group.keptId, removedId);
+            deleteOrderStmt.run(removedId);
+          }
+        }
+
+        for (const order of relinked) {
+          if (mergedKeptIds.has(order.id)) {
+            updateMergedStmt.run(
+              order.quantity,
+              order.entryPrice,
+              order.exitPrice,
+              order.entryTime,
+              order.exitTime,
+              order.entryName,
+              order.exitName,
+              order.strategy,
+              order.profit,
+              order.cumulativeNet,
+              order.commission,
+              order.clearingFee,
+              order.exchangeFee,
+              order.ipFee,
+              order.nfaFee,
+              order.mae,
+              order.mfe,
+              order.etd,
+              order.bars,
+              order.background,
+              order.description,
+              order.improvement,
+              order.role,
+              order.tradeStyle,
+              order.trendAlignment,
+              order.reviewed ? 1 : 0,
+              order.reviewGrade ?? null,
+              JSON.stringify(order.screenshots ?? []),
+              JSON.stringify(order.customFields ?? {}),
+              order.positionId,
+              order.linkedOrderId,
+              order.timeIsApproximate ? 1 : 0,
+              now,
+              order.id,
+            );
+          } else {
+            const prev = byId.get(order.id);
+            if (
+              prev &&
+              (prev.role !== order.role ||
+                prev.positionId !== order.positionId ||
+                prev.linkedOrderId !== order.linkedOrderId)
+            ) {
+              updateLinkStmt.run(order.role, order.positionId, order.linkedOrderId, now, order.id);
+            }
+          }
+        }
+      }
+
+      db.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(SPLIT_FILLS_MERGED_V1_KEY, "1");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   return db;
 }
 
@@ -474,7 +577,7 @@ function parseScreenshots(raw: unknown): string[] {
 }
 
 function parseReviewGrade(raw: unknown): ReviewGrade | null {
-  if (raw === "a_plus" || raw === "red_flag" || raw === "skip_be") return raw;
+  if (raw === "a_plus" || raw === "red_flag" || raw === "skip_be" || raw === "skip") return raw;
   return null;
 }
 

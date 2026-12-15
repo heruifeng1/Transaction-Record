@@ -50,9 +50,10 @@ export function parseOrderPatchBody(
       body.reviewGrade !== null &&
       body.reviewGrade !== "a_plus" &&
       body.reviewGrade !== "red_flag" &&
-      body.reviewGrade !== "skip_be"
+      body.reviewGrade !== "skip_be" &&
+      body.reviewGrade !== "skip"
     ) {
-      return { error: "复盘评级必须是 a_plus、red_flag、skip_be 或 null" };
+      return { error: "复盘评级必须是 a_plus、red_flag、skip_be、skip 或 null" };
     }
     patch.reviewGrade = body.reviewGrade;
   }

@@ -12,6 +12,7 @@
   var ownedIds = {};
   var generation = 0;
   var showSeq = 0;
+  var pendingCreates = 0;
   var pendingTimer = 0;
   var intervalTimer = 0;
   var showing = null;
@@ -79,10 +80,20 @@
     return side !== "short" && side !== "空" && side !== "sell";
   }
 
+  var FUTURES_ROOTS = {
+    MES: true, MNQ: true, MYM: true, M2K: true, MGC: true, MCL: true,
+    ES: true, NQ: true, YM: true, RTY: true, GC: true, CL: true
+  };
+  var latestStatusCache = {};
+  var LATEST_STATUS_TTL_MS = 60000;
+
   function symbolRoot(raw) {
     var s = String(raw || "").trim();
     if (s.indexOf(":") >= 0) s = s.split(":")[1];
-    return s.split(/[\s./:-]+/)[0].toUpperCase();
+    var token = s.split(/[\s./:-]+/)[0].toUpperCase();
+    var stripped = token.replace(/[FGHJKMNQUVXZ]\d{1,2}$/, "");
+    if (stripped && FUTURES_ROOTS[stripped]) return stripped;
+    return token;
   }
 
   function chartResolution(chart) {
@@ -204,7 +215,13 @@
     }
     if (!result) return;
     if (typeof result.then === "function") {
-      result.then(store).catch(function () { /* 单笔失败不影响其余标注 */ });
+      pendingCreates += 1;
+      result.then(function (id) {
+        if (gen === generation && pendingCreates > 0) pendingCreates -= 1;
+        store(id);
+      }).catch(function () {
+        if (gen === generation && pendingCreates > 0) pendingCreates -= 1;
+      });
       return;
     }
     store(result);
@@ -212,6 +229,7 @@
 
   function clear(chart) {
     generation += 1;
+    pendingCreates = 0;
     var ids = shapeIds.slice();
     shapeIds = [];
     ownedIds = {};
@@ -368,21 +386,23 @@
   }
 
   function setRangeProgrammatic(chart, fromSec, toSec) {
-    if (!chart || typeof chart.setVisibleRange !== "function") return;
+    if (!chart || typeof chart.setVisibleRange !== "function") return null;
     enableAutoScale(chart);
     isProgrammaticFocus = true;
-    programmaticFocusUntil = Date.now() + 450;
+    programmaticFocusUntil = Date.now() + 2500;
+    var res = null;
     try {
-      chart.setVisibleRange(
+      res = chart.setVisibleRange(
         { from: fromSec, to: toSec },
         { applyDefaultRightMargin: false }
       );
     } catch (e) { /* ignore */ }
     isProgrammaticFocus = false;
+    return res;
   }
 
   function focus(chart, trades) {
-    if (!chart || typeof chart.setVisibleRange !== "function") return;
+    if (!chart || typeof chart.setVisibleRange !== "function") return null;
     var times = [];
     (trades || []).forEach(function (trade) {
       var entryTime = toSec(trade && trade.entryTime);
@@ -390,12 +410,14 @@
       if (entryTime != null) times.push(entryTime);
       if (exitTime != null) times.push(exitTime);
     });
-    if (!times.length) return;
+    if (!times.length) return null;
     var minTime = Math.min.apply(null, times);
     var maxTime = Math.max.apply(null, times);
     var span = barSeconds(chart);
-    var pad = Math.max(15 * 60, span * 25, Math.round((maxTime - minTime) * 0.45));
-    setRangeProgrammatic(chart, minTime - pad, maxTime + pad);
+    var pad = (trades && trades.length > 3)
+      ? Math.min(30 * 60, Math.max(10 * 60, span * 15, Math.round((maxTime - minTime) * 0.15)))
+      : Math.max(15 * 60, span * 25, Math.round((maxTime - minTime) * 0.45));
+    return setRangeProgrammatic(chart, minTime - pad, maxTime + pad);
   }
 
   function frameLatestBars(chart, latestSec) {
@@ -405,11 +427,19 @@
   }
 
   function scaleCovers(chart, sec) {
+    var tolerance = barSeconds(chart);
+    try {
+      if (typeof chart.getVisibleRange === "function") {
+        var vr = chart.getVisibleRange();
+        if (vr && isFinite(vr.from) && isFinite(vr.to)) {
+          return sec >= vr.from - tolerance && sec <= vr.to + tolerance;
+        }
+      }
+    } catch (eVr) { /* fallback below */ }
     var scale = chart.getTimeScale && chart.getTimeScale();
     if (!scale || typeof scale.coordinateToTime !== "function") return false;
     var prev = null;
-    var tolerance = barSeconds(chart);
-    for (var x = 0; x <= 2400; x += 8) {
+    for (var x = 0; x <= 2400; x += 24) {
       var t = scale.coordinateToTime(x);
       if (t == null || !isFinite(t)) continue;
       if (Math.abs(t - sec) <= tolerance) return true;
@@ -461,9 +491,8 @@
     if (!showing) return;
     showing.userInteracted = true;
     showing.focused = true;
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      pendingTimer = 0;
+    if (!anchored(showing.chart, showing.trades) && !showing.outOfRange) {
+      render(showing.chart, showing.trades);
     }
   }
 
@@ -492,19 +521,38 @@
       chart.__tradeMarksRangeHook = true;
       try {
         chart.onVisibleRangeChanged().subscribe(null, function () {
+          if (!showing || showing.chart !== chart || showing.outOfRange) return;
           if (isProgrammaticFocus || Date.now() <= programmaticFocusUntil) return;
-          markUserInteracted();
+          if (showing.focused) {
+            showing.userInteracted = true;
+          }
         });
       } catch (e) { /* ignore */ }
     }
   }
 
+  function invalidateCache(symbol) {
+    if (!symbol) {
+      latestStatusCache = {};
+      return;
+    }
+    var root = symbolRoot(symbol);
+    Object.keys(latestStatusCache).forEach(function (k) {
+      if (!root || symbolRoot(k) === root) delete latestStatusCache[k];
+    });
+  }
+
   function fetchLatestBarStatus(symbol) {
     if (typeof fetch !== "function" || !symbol) return Promise.resolve(null);
+    var now = Date.now();
+    var cached = latestStatusCache[symbol];
+    if (cached && cached.expiresAt > now) {
+      return cached.promise ? cached.promise : Promise.resolve(cached.value);
+    }
     var base = String((typeof window !== "undefined" && window.__apiBase) || "").replace(/\/+$/, "");
-    var toSecNow = Math.floor(Date.now() / 1000) + 86400;
+    var toSecNow = Math.floor(now / 1000) + 86400;
     var url = base + "/api/history?symbol=" + encodeURIComponent(symbol) + "&resolution=1&from=0&to=" + toSecNow + "&countback=1";
-    return fetch(url, { headers: { "Accept": "application/json" } })
+    var reqPromise = fetch(url, { headers: { "Accept": "application/json" } })
       .then(function (resp) {
         return resp.json().then(function (data) {
           return { httpOk: resp.ok, data: data };
@@ -512,20 +560,30 @@
       })
       .then(function (res) {
         var d = res.data || {};
+        var val;
         if (!res.httpOk || d.s === "error") {
-          return { supported: false, errmsg: d.errmsg || "" };
+          val = { supported: false, errmsg: d.errmsg || "" };
+        } else {
+          var times = Array.isArray(d.t) ? d.t : [];
+          if (!times.length) {
+            val = { supported: true, latestSec: null };
+          } else {
+            var latestMs = Number(times[times.length - 1]);
+            val = {
+              supported: true,
+              latestSec: isFinite(latestMs) ? Math.floor(latestMs / 1000) : null
+            };
+          }
         }
-        var times = Array.isArray(d.t) ? d.t : [];
-        if (!times.length) return { supported: true, latestSec: null };
-        var latestMs = Number(times[times.length - 1]);
-        return {
-          supported: true,
-          latestSec: isFinite(latestMs) ? Math.floor(latestMs / 1000) : null
-        };
+        latestStatusCache[symbol] = { value: val, expiresAt: Date.now() + LATEST_STATUS_TTL_MS };
+        return val;
       })
       .catch(function () {
+        delete latestStatusCache[symbol];
         return null;
       });
+    latestStatusCache[symbol] = { promise: reqPromise, expiresAt: now + 5000 };
+    return reqPromise;
   }
 
   function show(chart, trades) {
@@ -545,6 +603,7 @@
       clearTimeout(pendingTimer);
       pendingTimer = 0;
     }
+    clear(chart);
     hideNotice();
     hookUserInteractions(chart);
 
@@ -555,34 +614,60 @@
       if (showing) showing.focused = true;
     }
 
+    function ensureAnchored(delayMs, retriesLeft) {
+      if (pendingTimer) clearTimeout(pendingTimer);
+      pendingTimer = setTimeout(function () {
+        pendingTimer = 0;
+        if (!showing || showing.seq !== seq || showing.chart !== chart || showing.outOfRange) return;
+        if (pendingCreates > 0) {
+          ensureAnchored(200, retriesLeft);
+          return;
+        }
+        if (!anchored(chart, showing.trades)) {
+          render(chart, showing.trades);
+          if (retriesLeft > 0) ensureAnchored(280, retriesLeft - 1);
+        }
+      }, delayMs);
+    }
+
     function tick() {
       if (!showing || showing.seq !== seq || showing.chart !== chart) return;
       if (showing.outOfRange) return;
       hookUserInteractions(chart);
-      if (tradeRoot && showing.switchWait < 12) {
+      if (tradeRoot && showing.switchWait < 15) {
         var activeSym = "";
         try { activeSym = String(chart.symbol() || ""); } catch (eSym) { /* ignore */ }
         if (symbolRoot(activeSym) !== tradeRoot) {
           showing.switchWait += 1;
-          pendingTimer = setTimeout(tick, 300);
+          pendingTimer = setTimeout(tick, 120);
           return;
         }
       }
       var first = firstEntryTime(showing.trades);
       var ready = first == null || scaleCovers(chart, first);
-      // 仅在首次定位尚未命中且用户未手动拖动时自动跳转；超过上限后彻底放权给用户。
+      // 仅在首次定位尚未命中且用户未手动拖动时自动跳转；超过上限后直接绘制并放权给用户。
       if (!ready && !showing.userInteracted && showing.focusAttempts < MAX_FOCUS_ATTEMPTS) {
         showing.focusAttempts += 1;
-        focus(chart, showing.trades);
-        pendingTimer = setTimeout(tick, 300);
+        var focusRes = focus(chart, showing.trades);
+        if (focusRes && typeof focusRes.then === "function") {
+          focusRes.then(function () {
+            if (!showing || showing.seq !== seq || showing.chart !== chart || showing.outOfRange) return;
+            finishFocus();
+            render(chart, showing.trades);
+            ensureAnchored(250, 2);
+          }).catch(function () {
+            if (!showing || showing.seq !== seq || showing.chart !== chart || showing.outOfRange) return;
+            pendingTimer = setTimeout(tick, 150);
+          });
+          pendingTimer = setTimeout(tick, 400);
+          return;
+        }
+        pendingTimer = setTimeout(tick, 150);
         return;
       }
       finishFocus();
       render(chart, showing.trades);
-      pendingTimer = setTimeout(function () {
-        if (!showing || showing.seq !== seq || showing.chart !== chart || showing.outOfRange) return;
-        if (!anchored(chart, showing.trades)) render(chart, showing.trades);
-      }, 500);
+      ensureAnchored(260, 2);
     }
 
     if (chart.onSymbolChanged && !chart.__tradeMarksSymbolHook) {
@@ -676,5 +761,12 @@
     return !!ownedIds[id];
   }
 
-  window.TradeMarks = { render: render, clear: clear, focus: focus, show: show, isOwned: isOwned };
+  window.TradeMarks = {
+    render: render,
+    clear: clear,
+    focus: focus,
+    show: show,
+    isOwned: isOwned,
+    invalidateCache: invalidateCache
+  };
 })();

@@ -19,6 +19,7 @@ Data model:
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import math
 import os
 import random
@@ -217,7 +218,7 @@ class LocalUSProvider(MarketDataProvider):
 
     def __init__(self) -> None:
         self._minute_cache: dict[str, list[Bar]] = {}
-        self._agg_cache: dict[tuple[str, str], tuple[int, list[Bar]]] = {}
+        self._agg_cache: dict[tuple[str, str], tuple[int, list[Bar], list[int]]] = {}
         self._file_version_seen: int = _FILE_VERSION
         self._lock = threading.Lock()
 
@@ -478,18 +479,20 @@ class LocalUSProvider(MarketDataProvider):
             "volume": round(_logn(rng, st["vol"], 0.75), 1),
         }
 
-    def _aggregate(self, symbol: str, res: str, chain: list[Bar]) -> list[Bar]:
+    def _aggregate(self, symbol: str, res: str, chain: list[Bar]) -> tuple[list[Bar], list[int]]:
         key = (symbol, res)
         cached = self._agg_cache.get(key)
         if cached is not None and cached[0] == len(chain):
-            return [dict(b) for b in cached[1]]
+            return cached[1], cached[2]
         bars: list[Bar] = []
+        times: list[int] = []
         cur: Bar | None = None
         for b in chain:
             slot = _slot_of_ms(res, int(b["time"]))
             if cur is None or int(cur["time"]) != slot:
                 if cur is not None:
                     bars.append(cur)
+                    times.append(int(cur["time"]))
                 cur = {
                     "time": slot,
                     "open": float(b["open"]),
@@ -505,8 +508,9 @@ class LocalUSProvider(MarketDataProvider):
                 cur["volume"] = float(cur["volume"]) + float(b["volume"])
         if cur is not None:
             bars.append(cur)
-        self._agg_cache[key] = (len(chain), bars)
-        return [dict(b) for b in bars]
+            times.append(int(cur["time"]))
+        self._agg_cache[key] = (len(chain), bars, times)
+        return bars, times
 
     # ---------------- history ----------------
 
@@ -531,17 +535,19 @@ class LocalUSProvider(MarketDataProvider):
         to_ms = int(to_ts) * 1000
         from_ms = int(from_ts) * 1000
         if _is_file_symbol(symbol):
-            chain = _load_file_bars(symbol)
+            chain, times = _load_file_bars_indexed(symbol)
             if self._file_version_seen != _FILE_VERSION:
                 for k in [k for k in self._agg_cache if _is_file_symbol(k[0])]:
                     self._agg_cache.pop(k, None)
                 self._file_version_seen = _FILE_VERSION
             if res != "1":
-                chain = self._aggregate(symbol, res, chain)
+                chain, times = self._aggregate(symbol, res, chain)
+            end_idx = bisect_left(times, to_ms)
             if count_back > 0:
-                bars = [b for b in chain if int(b["time"]) < to_ms]
-                return bars[-count_back:]
-            return [b for b in chain if int(b["time"]) >= from_ms and int(b["time"]) < to_ms]
+                start_idx = max(0, end_idx - count_back)
+                return [dict(b) for b in chain[start_idx:end_idx]]
+            start_idx = bisect_left(times, from_ms)
+            return [dict(b) for b in chain[start_idx:end_idx]]
         if res == "D":
             chain = self._day_chain(symbol, to_ms)
         elif res == "W":
@@ -565,20 +571,16 @@ class LocalUSProvider(MarketDataProvider):
         if not _is_file_symbol(symbol):
             return None
         res = _short_res(resolution)
-        chain = _load_file_bars(symbol)
+        chain, times = _load_file_bars_indexed(symbol)
         if self._file_version_seen != _FILE_VERSION:
             for k in [k for k in self._agg_cache if _is_file_symbol(k[0])]:
                 self._agg_cache.pop(k, None)
             self._file_version_seen = _FILE_VERSION
         if res != "1":
-            chain = self._aggregate(symbol, res, chain)
+            chain, times = self._aggregate(symbol, res, chain)
         to_ms = int(to_ts) * 1000
-        previous = None
-        for bar in chain:
-            if int(bar["time"]) >= to_ms:
-                break
-            previous = int(bar["time"])
-        return previous
+        idx = bisect_left(times, to_ms) - 1
+        return times[idx] if idx >= 0 else None
 
     # ---------------- live stream ----------------
 
@@ -665,6 +667,7 @@ class _IdleKlineStream(KlineStream):
 
 
 _FILE_CACHE: dict[str, list[Bar]] = {}
+_FILE_TIMES: dict[str, list[int]] = {}
 _FILE_VERSION: int = 0
 _FILE_LOCK = threading.Lock()
 _BJ_TZ = ZoneInfo("Asia/Shanghai")
@@ -934,6 +937,7 @@ def commit_bars_import(
         tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(tmp_path, path)
         _FILE_CACHE.pop(sym, None)
+        _FILE_TIMES.pop(sym, None)
         _FILE_VERSION += 1
 
     return {
@@ -950,12 +954,13 @@ def commit_mes_bars_import(raw_text: str, block_decisions: dict[str, dict[str, A
     return commit_bars_import(raw_text, block_decisions=block_decisions, symbol="MES")
 
 
-def _load_file_bars(symbol: str) -> list[Bar]:
+def _load_file_bars_indexed(symbol: str) -> tuple[list[Bar], list[int]]:
     sym = normalize_file_symbol(symbol) or symbol
     with _FILE_LOCK:
         cached = _FILE_CACHE.get(sym)
-        if cached is not None:
-            return cached
+        cached_times = _FILE_TIMES.get(sym)
+        if cached is not None and cached_times is not None:
+            return cached, cached_times
         path = _bars_file_path(sym)
         if not path.is_file():
             raise ProviderError(f"找不到 {sym} K 线文件，请先导入 {sym} 的 1 分钟 K 线数据", retryable=False, code="missing_file")
@@ -981,8 +986,14 @@ def _load_file_bars(symbol: str) -> list[Bar]:
         if not bars:
             raise ProviderError(f"{path.name} 没有 K 线", retryable=False, code="empty_file")
         bars.sort(key=lambda row: int(row["time"]))
+        times = [int(row["time"]) for row in bars]
         _FILE_CACHE[sym] = bars
-        return bars
+        _FILE_TIMES[sym] = times
+        return bars, times
+
+
+def _load_file_bars(symbol: str) -> list[Bar]:
+    return _load_file_bars_indexed(symbol)[0]
 
 
 def _slot_of_ms(res: str, t_ms: int) -> int:

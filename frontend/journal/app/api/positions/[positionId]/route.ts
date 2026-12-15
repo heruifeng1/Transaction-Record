@@ -24,7 +24,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ posit
       patch.reviewGrade !== undefined ? patch.reviewGrade : existingLegs[0].reviewGrade;
     const existingTrend = existingLegs.find((l) => l.trendAlignment != null)?.trendAlignment ?? null;
     const effectiveTrend = patch.trendAlignment !== undefined ? patch.trendAlignment : existingTrend;
-    if (effectiveGrade !== "skip_be" && !effectiveTrend) {
+    if (effectiveGrade !== "skip_be" && effectiveGrade !== "skip" && !effectiveTrend) {
       return Response.json({ error: "整笔头寸确认归档前必须先选择「顺势」或「逆势」" }, { status: 400 });
     }
   }

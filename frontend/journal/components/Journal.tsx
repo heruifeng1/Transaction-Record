@@ -15,6 +15,7 @@ import {
   type PositionSummaryRow,
   type ReviewPnlSort,
   type SessionOrderRow,
+  type TradingSession,
 } from "@/lib/groupSessions";
 import type { OrderImportDecisions, OrderImportPreview } from "@/lib/importDiff";
 import {
@@ -80,6 +81,16 @@ function formatTime(value: string): string {
 
 function sideLabel(side: Order["side"]): string {
   return side === "long" ? "多头" : "空头";
+}
+
+function archivedLabel(grade: ReviewGrade | null): string {
+  if (grade === "skip_be") return "打平跳过";
+  if (grade === "skip") return "已跳过";
+  return "已归档";
+}
+
+function isSkippedGrade(grade: ReviewGrade | null): boolean {
+  return grade === "skip" || grade === "skip_be";
 }
 
 const COLUMNS = JOURNAL_COLUMNS;
@@ -157,10 +168,12 @@ export default function Journal({
   const [reviewPanelHeight, setReviewPanelHeight] = useState<number>(360);
   const [resizing, setResizing] = useState<null | "x" | "y">(null);
   const [newestFirst, setNewestFirst] = useState(true);
+  const [sessionChartView, setSessionChartView] = useState<{ sessionId: string; symbolRoot: string } | null>(null);
   const [collapsedSessions, setCollapsedSessions] = useState<Record<string, boolean>>({});
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [visibleIds, setVisibleIds] = useState<ColumnId[]>(initialVisibleIds);
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const leftPaneRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
   const columnPickerRef = useRef<HTMLDivElement>(null);
   const activeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -293,9 +306,9 @@ export default function Journal({
     setResizing("y");
 
     function onMouseMove(moveEvent: MouseEvent) {
-      const drawerHeight = drawerRef.current?.clientHeight ?? window.innerHeight - 48;
-      const maxHeight = Math.max(220, drawerHeight - 180);
-      const next = Math.round(Math.min(Math.max(150, startHeight + (startY - moveEvent.clientY)), maxHeight));
+      const containerHeight = leftPaneRef.current?.clientHeight ?? window.innerHeight - 48;
+      const maxHeight = Math.max(220, containerHeight - 160);
+      const next = Math.round(Math.min(Math.max(180, startHeight + (startY - moveEvent.clientY)), maxHeight));
       lastHeight = next;
       setReviewPanelHeight(next);
     }
@@ -352,15 +365,25 @@ export default function Journal({
       { type: "journal:focus-order", trade: trades[0] ?? chartTrade(order), trades },
       window.location.origin,
     );
-    frame.postMessage({ type: "journal:panel-visible" }, window.location.origin);
+  }
+
+  function postTradesList(list: Order[]) {
+    const frame = frameRef.current?.contentWindow;
+    if (!frame || list.length === 0) return;
+    const trades = list.map((item) => chartTrade(item));
+    frame.postMessage(
+      { type: "journal:focus-order", trade: trades[0], trades },
+      window.location.origin,
+    );
   }
 
   function openOrder(order: Order, focusField?: NoteField) {
+    setSessionChartView(null);
     setChartMounted(true);
     setChartOpen(true);
     setActiveId(order.id);
+    setReviewPanelOpen(true);
     if (focusField) {
-      setReviewPanelOpen(true);
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
           const el = drawerFieldRefs.current[focusField];
@@ -371,11 +394,6 @@ export default function Journal({
       });
     }
   }
-
-  useEffect(() => {
-    if (!chartOpen || !activeOrder) return;
-    postTrade(activeOrder);
-  }, [chartOpen, activeOrder]);
 
   useEffect(() => {
     if (!chartOpen) return;
@@ -505,6 +523,83 @@ export default function Journal({
     const grouped = groupOrdersIntoSessions(filteredOrders);
     return newestFirst ? grouped : [...grouped].reverse();
   }, [filteredOrders, newestFirst]);
+
+  const activeSessionView = useMemo(() => {
+    if (!sessionChartView) return null;
+    const session = sessions.find((s) => s.sessionId === sessionChartView.sessionId);
+    if (!session) return null;
+    const bucketMap = new Map<string, { symbol: string; orders: Order[]; netProfit: number }>();
+    for (const row of session.rows) {
+      const sym = rootSymbol(row.order.symbol) || row.order.symbol;
+      const cur = bucketMap.get(sym) ?? { symbol: sym, orders: [], netProfit: 0 };
+      cur.orders.push(row.order);
+      cur.netProfit += row.order.profit ?? 0;
+      bucketMap.set(sym, cur);
+    }
+    const symbolBuckets = [...bucketMap.values()].sort((a, b) => {
+      if (b.orders.length !== a.orders.length) return b.orders.length - a.orders.length;
+      const aLocal = a.symbol === "MNQ" || a.symbol === "MES" ? 1 : 0;
+      const bLocal = b.symbol === "MNQ" || b.symbol === "MES" ? 1 : 0;
+      return bLocal - aLocal;
+    });
+    if (symbolBuckets.length === 0) return null;
+    const activeBucket =
+      symbolBuckets.find((b) => b.symbol === sessionChartView.symbolRoot) ?? symbolBuckets[0];
+    return {
+      session,
+      symbolBuckets,
+      activeSymbol: activeBucket.symbol,
+      orders: activeBucket.orders,
+      totalProfit: activeBucket.netProfit,
+    };
+  }, [sessionChartView, sessions]);
+
+  function openSessionAll(session: TradingSession, preferredSymbol?: string) {
+    const bucketMap = new Map<string, number>();
+    for (const row of session.rows) {
+      const sym = rootSymbol(row.order.symbol) || row.order.symbol;
+      bucketMap.set(sym, (bucketMap.get(sym) ?? 0) + 1);
+    }
+    const sortedSyms = [...bucketMap.entries()].sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      const aLocal = a[0] === "MNQ" || a[0] === "MES" ? 1 : 0;
+      const bLocal = b[0] === "MNQ" || b[0] === "MES" ? 1 : 0;
+      return bLocal - aLocal;
+    });
+    const activeOrderSym = activeOrder ? rootSymbol(activeOrder.symbol) : "";
+    const chosen =
+      (preferredSymbol && bucketMap.has(preferredSymbol) ? preferredSymbol : "") ||
+      (selectedSymbol && bucketMap.has(selectedSymbol) ? selectedSymbol : "") ||
+      (activeOrderSym && bucketMap.has(activeOrderSym) ? activeOrderSym : "") ||
+      sortedSyms[0]?.[0] ||
+      "";
+    if (!chosen) return;
+    setChartMounted(true);
+    setChartOpen(true);
+    setSessionChartView({ sessionId: session.sessionId, symbolRoot: chosen });
+  }
+
+  const activeFocusKey = activeOrder
+    ? `${activeOrder.id}|${activeOrder.positionId}|${activeOrder.symbol}|${activeOrder.entryTime}|${activeOrder.exitTime}|${activeOrder.entryPrice ?? ""}|${activeOrder.exitPrice ?? ""}`
+    : "";
+
+  const chartFocusKey =
+    activeSessionView && activeSessionView.orders.length > 0
+      ? `session|${activeSessionView.session.sessionId}|${activeSessionView.activeSymbol}|${activeSessionView.orders
+          .map((o) => o.id)
+          .join(",")}`
+      : activeFocusKey;
+
+  useEffect(() => {
+    if (!chartOpen) return;
+    if (activeSessionView && activeSessionView.orders.length > 0) {
+      postTradesList(activeSessionView.orders);
+    } else if (activeOrder) {
+      postTrade(activeOrder);
+    }
+    // 仅在选中订单/时段全部展示切换或图表坐标变化时定位图表
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartOpen, chartFocusKey]);
 
   const pnlSortedRows = useMemo(
     () =>
@@ -1281,6 +1376,9 @@ export default function Journal({
       improvement,
       reviewed: true,
     };
+    if (legs.some((l) => l.reviewGrade === "skip" || l.reviewGrade === "skip_be")) {
+      patchPayload.reviewGrade = null;
+    }
     if (syncPos) {
       patchPayload.trendAlignment = effectiveTrend;
     }
@@ -1339,6 +1437,54 @@ export default function Journal({
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "跳过失败");
+    } finally {
+      setSavingIds((prev) => {
+        const next = { ...prev };
+        delete next[order.id];
+        return next;
+      });
+    }
+  }
+
+  async function skipOrderReview(order: Order, forceSyncPosition?: boolean) {
+    if (savingIds[order.id]) return;
+    const syncPos = forceSyncPosition ?? shouldSyncPosition(order);
+    const legs = syncPos ? positionOrders(order) : [order];
+    const { background, description, improvement } = readRowNotes(order);
+    const patchPayload: Record<string, unknown> = {
+      background,
+      description,
+      improvement,
+      reviewed: true,
+      reviewGrade: "skip",
+    };
+    setSavingIds((prev) => ({ ...prev, [order.id]: true }));
+    setError("");
+    if (trendErrorOrderId === order.id) setTrendErrorOrderId(null);
+    try {
+      const updated = await patchOrderOrPosition(order, patchPayload, syncPos);
+      mergeUpdatedOrders(updated);
+      const updatedIds = new Set(updated.map((u) => u.id));
+      for (const uid of updatedIds) clearOrderDrafts(uid);
+      setEditingIds((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const uid of updatedIds) {
+          if (next[uid]) {
+            delete next[uid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setStatus(
+        syncPos && legs.length > 1
+          ? `已跳过整笔头寸复盘（共 ${legs.length} 笔，主单 #${order.tradeNumber}，可在已归档退回）`
+          : `已跳过复盘 #${order.tradeNumber}（可在已归档退回）`,
+      );
+      advanceActiveAfterConfirm(updatedIds, order.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "跳过复盘失败");
     } finally {
       setSavingIds((prev) => {
         const next = { ...prev };
@@ -1480,10 +1626,15 @@ export default function Journal({
   async function reopenOrder(order: Order, forceSyncPosition?: boolean) {
     if (savingIds[order.id]) return;
     const syncPos = forceSyncPosition ?? shouldSyncPosition(order);
+    const legs = syncPos ? positionOrders(order) : [order];
+    const patchPayload: Record<string, unknown> = { reviewed: false };
+    if (legs.some((l) => isSkippedGrade(l.reviewGrade))) {
+      patchPayload.reviewGrade = null;
+    }
     setSavingIds((prev) => ({ ...prev, [order.id]: true }));
     setError("");
     try {
-      const updated = await patchOrderOrPosition(order, { reviewed: false }, syncPos);
+      const updated = await patchOrderOrPosition(order, patchPayload, syncPos);
       mergeUpdatedOrders(updated);
       const updatedIds = new Set(updated.map((u) => u.id));
       for (const uid of updatedIds) clearOrderDrafts(uid);
@@ -1900,12 +2051,26 @@ export default function Journal({
                             >
                               跳过
                             </button>
-                          ) : null}
+                          ) : (
+                            <button
+                              type="button"
+                              className="review-btn is-skip"
+                              disabled={isSaving}
+                              title="不想复盘这笔订单，直接跳过归档（不要求填顺/逆势，后续可在已归档退回）"
+                              onClick={() => void skipOrderReview(order)}
+                            >
+                              不复盘
+                            </button>
+                          )}
                         </>
                       ) : !isEditing ? (
                         <>
-                          <span className="archived-tag">
-                            {order.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                          <span
+                            className={
+                              isSkippedGrade(order.reviewGrade) ? "archived-tag is-skipped" : "archived-tag"
+                            }
+                          >
+                            {archivedLabel(order.reviewGrade)}
                           </span>
                           <button
                             type="button"
@@ -2125,18 +2290,33 @@ export default function Journal({
                   <td className="review-cell" onClick={(event) => event.stopPropagation()}>
                     <div className="review-actions">
                       {!pos.reviewed ? (
-                        <button
-                          type="button"
-                          className="review-btn is-confirm"
-                          disabled={isSaving}
-                          onClick={() => void confirmOrder(order, true)}
-                        >
-                          {isSaving ? "保存…" : "确认"}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="review-btn is-confirm"
+                            disabled={isSaving}
+                            onClick={() => void confirmOrder(order, true)}
+                          >
+                            {isSaving ? "保存…" : "确认"}
+                          </button>
+                          <button
+                            type="button"
+                            className="review-btn is-skip"
+                            disabled={isSaving}
+                            title="不想复盘这笔头寸，直接跳过归档（不要求填顺/逆势，后续可在已归档退回）"
+                            onClick={() => void skipOrderReview(order, true)}
+                          >
+                            不复盘
+                          </button>
+                        </>
                       ) : !isAnyEditing ? (
                         <>
-                          <span className="archived-tag">
-                            {pos.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                          <span
+                            className={
+                              isSkippedGrade(pos.reviewGrade) ? "archived-tag is-skipped" : "archived-tag"
+                            }
+                          >
+                            {archivedLabel(pos.reviewGrade)}
                           </span>
                           <button
                             type="button"
@@ -2183,6 +2363,24 @@ export default function Journal({
     );
   }
 
+  const activeSyncPos = !!(activeOrder && shouldSyncPosition(activeOrder));
+  const activePosLegs = activeOrder ? positionOrders(activeOrder) : [];
+  const activeEditing = !!(
+    activeOrder &&
+    (activeSyncPos ? activePosLegs.some((l) => editingIds[l.id]) : editingIds[activeOrder.id])
+  );
+  const activeLocked = !!(activeOrder && activeOrder.reviewed && !activeEditing);
+  const activeSaving = !!(activeOrder && savingIds[activeOrder.id]);
+  const activePrevVisible = activeOrder ? findPrevVisibleOrder(activeOrder.id) : undefined;
+  const activeFallbackPrev = activeOrder ? prevBackgroundOrderById.get(activeOrder.id) : undefined;
+  const activeHasPrevSource = !!(activePrevVisible || activeFallbackPrev);
+  const activeEfficiency = activeOrder ? analyzeOrderEfficiency(activeOrder) : null;
+  const activeShots = activeOrder
+    ? activeSyncPos
+      ? [...new Set(activePosLegs.flatMap((l) => l.screenshots ?? []))]
+      : activeOrder.screenshots ?? []
+    : [];
+
   return (
     <div
       className={[
@@ -2192,6 +2390,7 @@ export default function Journal({
         .filter(Boolean)
         .join(" ")}
     >
+    <div className="journal-left" ref={leftPaneRef}>
     <div className="journal">
       <form className="toolbar" onSubmit={(event) => event.preventDefault()}>
         <label className="file">
@@ -2672,18 +2871,30 @@ export default function Journal({
       ) : (
         sessions.map((session) => {
           const isCollapsed = !!collapsedSessions[session.sessionId];
+          const isShowingAll = !!(
+            chartOpen &&
+            activeSessionView &&
+            activeSessionView.session.sessionId === session.sessionId
+          );
+          const toggleCollapse = () =>
+            setCollapsedSessions((prev) => ({
+              ...prev,
+              [session.sessionId]: !isCollapsed,
+            }));
           return (
             <section className="session-card" id={session.sessionId} key={session.sessionId}>
-              <button
-                type="button"
+              <div
+                role="button"
+                tabIndex={0}
                 className={isCollapsed ? "session-header is-collapsed" : "session-header"}
                 aria-expanded={!isCollapsed}
-                onClick={() =>
-                  setCollapsedSessions((prev) => ({
-                    ...prev,
-                    [session.sessionId]: !isCollapsed,
-                  }))
-                }
+                onClick={toggleCollapse}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    toggleCollapse();
+                  }
+                }}
               >
                 <div className="session-header-left">
                   <span className="session-chevron">{isCollapsed ? "▶" : "▼"}</span>
@@ -2749,8 +2960,19 @@ export default function Journal({
                   <span className={`session-pnl ${moneyClass(session.netProfit) ?? ""}`}>
                     {formatSignedMoney(session.netProfit)}
                   </span>
+                  <button
+                    type="button"
+                    className={isShowingAll ? "session-show-all-btn is-active" : "session-show-all-btn"}
+                    title="在右侧 K 线图中一次标出该时间段内的全部订单"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openSessionAll(session);
+                    }}
+                  >
+                    {isShowingAll ? "📊 展示中" : "📊 全部展示"}
+                  </button>
                 </div>
-              </button>
+              </div>
 
               {!isCollapsed ? renderOrdersTable(session.rows, session.startDate) : null}
             </section>
@@ -2758,25 +2980,382 @@ export default function Journal({
         })
       )}
     </div>
-    {chartMounted ? (() => {
-      const activeSyncPos = !!(activeOrder && shouldSyncPosition(activeOrder));
-      const activePosLegs = activeOrder ? positionOrders(activeOrder) : [];
-      const activeEditing = !!(
-        activeOrder &&
-        (activeSyncPos ? activePosLegs.some((l) => editingIds[l.id]) : editingIds[activeOrder.id])
-      );
-      const activeLocked = !!(activeOrder && activeOrder.reviewed && !activeEditing);
-      const activeSaving = !!(activeOrder && savingIds[activeOrder.id]);
-      const activePrevVisible = activeOrder ? findPrevVisibleOrder(activeOrder.id) : undefined;
-      const activeFallbackPrev = activeOrder ? prevBackgroundOrderById.get(activeOrder.id) : undefined;
-      const activeHasPrevSource = !!(activePrevVisible || activeFallbackPrev);
-      const activeEfficiency = activeOrder ? analyzeOrderEfficiency(activeOrder) : null;
-      const activeShots = activeOrder
-        ? activeSyncPos
-          ? [...new Set(activePosLegs.flatMap((l) => l.screenshots ?? []))]
-          : activeOrder.screenshots ?? []
-        : [];
-      return (
+    {activeOrder && reviewPanelOpen ? (
+      <>
+      <div
+        className="drawer-resize-y"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="上下拖动调整日志列表与复盘表单高度"
+        title="上下拖动调整日志列表与复盘表单高度（双击恢复默认）"
+        onMouseDown={startResizeY}
+        onDoubleClick={() => {
+          setReviewPanelHeight(360);
+          try { localStorage.removeItem("journal-review-height"); } catch { /* ignore */ }
+          requestAnimationFrame(notifyChartResize);
+        }}
+      />
+      <section
+        className="drawer-review-panel is-left-dock"
+        style={{ height: reviewPanelHeight }}
+        aria-label="当前订单复盘编辑"
+      >
+        <div className="left-review-head">
+          <div className="left-review-title">
+            <span className="left-review-badge">复盘表单</span>
+            <strong>
+              #{activeOrder.tradeNumber} {activeOrder.symbol} {sideLabel(activeOrder.side)}
+            </strong>
+            {activeOrder.profit != null ? (
+              <span className={moneyClass(activeOrder.profit)}>
+                {formatSignedMoney(activeOrder.profit)}
+              </span>
+            ) : null}
+            {activePosLegs.length > 1 ? (
+              <span className={activeSyncPos ? "pos-sync-badge" : "muted"}>
+                {activeSyncPos
+                  ? `头寸联动 · 同步 ${activePosLegs.length} 笔`
+                  : `本头寸 ${activePosLegs.length} 笔`}
+              </span>
+            ) : null}
+          </div>
+          <div className="left-review-actions">
+            {!activeOrder.reviewed ? (
+              <>
+                <button
+                  type="button"
+                  className="drawer-confirm-btn"
+                  disabled={activeSaving}
+                  onClick={() => void confirmOrder(activeOrder)}
+                >
+                  {activeSaving ? "归档中…" : "确认归档"}
+                </button>
+                <button
+                  type="button"
+                  className="drawer-skip-btn"
+                  disabled={activeSaving}
+                  title="不想复盘这笔订单，直接跳过并进入下一笔（不要求填顺/逆势）"
+                  onClick={() => void skipOrderReview(activeOrder)}
+                >
+                  不复盘
+                </button>
+              </>
+            ) : !activeEditing ? (
+              <button type="button" onClick={() => startEditing(activeOrder.id)}>
+                编辑
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="drawer-confirm-btn"
+                  disabled={activeSaving}
+                  onClick={() => void confirmOrder(activeOrder)}
+                >
+                  {activeSaving ? "保存…" : "确认"}
+                </button>
+                <button
+                  type="button"
+                  disabled={activeSaving}
+                  onClick={() => void reopenOrder(activeOrder)}
+                >
+                  退回
+                </button>
+              </>
+            )}
+            <button type="button" onClick={() => setReviewPanelOpen(false)}>
+              收起
+            </button>
+          </div>
+        </div>
+
+        <div className="drawer-dict-row">
+          <div
+            className={
+              trendErrorOrderId === activeOrder.id && !activeOrder.trendAlignment
+                ? "drawer-trend-group is-error"
+                : "drawer-trend-group"
+            }
+          >
+            <span className="drawer-dict-label">
+              顺/逆势
+              <span className="required-star" title="确认归档前必选">*</span>
+            </span>
+            <div className="trend-segmented" role="group" aria-label="顺势或逆势">
+              <button
+                type="button"
+                disabled={activeLocked}
+                className={
+                  activeOrder.trendAlignment === "with_trend" ? "trend-btn is-with is-active" : "trend-btn is-with"
+                }
+                onClick={() => void setTrendAlignment(activeOrder, "with_trend")}
+              >
+                顺势
+              </button>
+              <button
+                type="button"
+                disabled={activeLocked}
+                className={
+                  activeOrder.trendAlignment === "counter_trend"
+                    ? "trend-btn is-counter is-active"
+                    : "trend-btn is-counter"
+                }
+                onClick={() => void setTrendAlignment(activeOrder, "counter_trend")}
+              >
+                逆势
+              </button>
+            </div>
+          </div>
+          {dictGroups.map((group) => {
+            const tags = (activeOrder.customFields ?? {})[group.id] ?? [];
+            const isPickerOpen = openDictPicker?.groupId === group.id;
+            return (
+              <div key={group.id} className="drawer-dict-group">
+                <span className="drawer-dict-label" title={`在下方输入框输入 /${group.trigger} 也可快速选用`}>
+                  {group.name}
+                </span>
+                <div className="dict-tags">
+                  {tags.map((tag) => (
+                    <span key={tag} className="dict-tag">
+                      <span>{tag}</span>
+                      {!activeLocked ? (
+                        <button
+                          type="button"
+                          className="dict-tag-remove"
+                          aria-label={`移除 ${tag}`}
+                          onClick={() => void removeCustomTag(activeOrder, group.id, tag)}
+                        >
+                          ×
+                        </button>
+                      ) : null}
+                    </span>
+                  ))}
+                  {activeLocked && tags.length === 0 ? <span className="muted">—</span> : null}
+                  {!activeLocked && group.items.length > 0 ? (
+                    <button
+                      type="button"
+                      className={isPickerOpen ? "dict-picker-trigger is-open" : "dict-picker-trigger"}
+                      aria-expanded={isPickerOpen}
+                      onClick={(event) => {
+                        if (isPickerOpen) {
+                          setOpenDictPicker(null);
+                          return;
+                        }
+                        const r = event.currentTarget.getBoundingClientRect();
+                        setOpenDictPicker({
+                          groupId: group.id,
+                          rect: { top: r.top, bottom: r.bottom, left: r.left },
+                        });
+                      }}
+                    >
+                      {group.multiSelect ? "+ 多选" : "+ 选择"}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+          <Link href="/dictionary" className="drawer-dict-link">
+            维护字典 →
+          </Link>
+          <button
+            type="button"
+            className="drawer-promote-btn"
+            disabled={promotingStudy}
+            title="将该笔复盘文字与 K 线截图一键沉淀到「学习资料库」"
+            onClick={() => void promoteOrderToStudy(activeOrder)}
+          >
+            {promotingStudy ? "沉淀中…" : "📚 沉淀学习库"}
+          </button>
+        </div>
+
+        {activeShots.length > 0 ? (
+          <div className="drawer-screenshots-strip" aria-label="已保存 K 线截图">
+            <span className="drawer-dict-label">K 线截图</span>
+            <div className="drawer-shot-list">
+              {activeShots.map((file) => (
+                <div key={file} className="drawer-shot-thumb">
+                  <button
+                    type="button"
+                    className="drawer-shot-open"
+                    title="点击查看大图"
+                    onClick={() => setLightboxShot(file)}
+                  >
+                    <img src={`/api/screenshots/${encodeURIComponent(file)}`} alt={`#${activeOrder.tradeNumber} K 线截图`} />
+                  </button>
+                  <button
+                    type="button"
+                    className="drawer-shot-del"
+                    aria-label="删除截图"
+                    title="删除截图"
+                    onClick={() => void deleteOrderScreenshot(activeOrder, file)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="drawer-notes-grid">
+          <div className="drawer-field is-full">
+            <div className="drawer-field-head">
+              <label htmlFor={`drawer-bg-${activeOrder.id}`}>
+                市场背景 <span className="muted">（大周期位置 + 小周期结构，如：5m到MM / 1m抛售高潮触EMA）</span>
+              </label>
+              {!activeLocked ? (
+                <button
+                  type="button"
+                  className="copy-prev-btn"
+                  disabled={!activeHasPrevSource}
+                  title={
+                    activeFallbackPrev
+                      ? `复制 #${activeFallbackPrev.tradeNumber} 的市场背景：${activeFallbackPrev.background}`
+                      : activePrevVisible
+                        ? `复制上一行（#${activePrevVisible.tradeNumber}）的市场背景`
+                        : "当前是第一行，没有可沿用的上一行"
+                  }
+                  onClick={() => void copyPrevBackground(activeOrder, activePrevVisible)}
+                >
+                  沿用上行
+                </button>
+              ) : null}
+            </div>
+            {activeLocked ? (
+              <div className={activeOrder.background.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
+                {activeOrder.background.trim() || "—"}
+              </div>
+            ) : (
+              <textarea
+                id={`drawer-bg-${activeOrder.id}`}
+                ref={(el) => {
+                  drawerFieldRefs.current.background = el;
+                }}
+                rows={2}
+                placeholder="填写客观市场背景（支持输入 / 触发字典词条）"
+                value={getNoteValue(activeOrder, "background")}
+                onChange={(event) => handleNoteChange(activeOrder, "background", event.target)}
+                onClick={(event) =>
+                  syncSlashAtCursor(activeOrder, "background", event.currentTarget.value, event.currentTarget)
+                }
+                onKeyUp={(event) => {
+                  if (
+                    event.key !== "ArrowDown" &&
+                    event.key !== "ArrowUp" &&
+                    event.key !== "Enter" &&
+                    event.key !== "Escape" &&
+                    event.key !== "Tab"
+                  ) {
+                    syncSlashAtCursor(activeOrder, "background", event.currentTarget.value, event.currentTarget);
+                  }
+                }}
+                onKeyDown={(event) => handleNoteKeyDown(activeOrder, "background", event)}
+                onBlur={() => {
+                  setSlashPopup((prev) =>
+                    prev?.orderId === activeOrder.id && prev.field === "background" ? null : prev,
+                  );
+                  void saveNotes(activeOrder);
+                }}
+              />
+            )}
+          </div>
+
+          <div className="drawer-field">
+            <div className="drawer-field-head">
+              <label htmlFor={`drawer-desc-${activeOrder.id}`}>
+                入场依据 <span className="muted">（下单理由；支持 /形态 /阶段）</span>
+              </label>
+            </div>
+            {activeLocked ? (
+              <div className={activeOrder.description.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
+                {activeOrder.description.trim() || "—"}
+              </div>
+            ) : (
+              <textarea
+                id={`drawer-desc-${activeOrder.id}`}
+                ref={(el) => {
+                  drawerFieldRefs.current.description = el;
+                }}
+                rows={3}
+                placeholder="当时为什么点下单？（支持输入 / 触发字典）"
+                value={getNoteValue(activeOrder, "description")}
+                onChange={(event) => handleNoteChange(activeOrder, "description", event.target)}
+                onClick={(event) =>
+                  syncSlashAtCursor(activeOrder, "description", event.currentTarget.value, event.currentTarget)
+                }
+                onKeyUp={(event) => {
+                  if (
+                    event.key !== "ArrowDown" &&
+                    event.key !== "ArrowUp" &&
+                    event.key !== "Enter" &&
+                    event.key !== "Escape" &&
+                    event.key !== "Tab"
+                  ) {
+                    syncSlashAtCursor(activeOrder, "description", event.currentTarget.value, event.currentTarget);
+                  }
+                }}
+                onKeyDown={(event) => handleNoteKeyDown(activeOrder, "description", event)}
+                onBlur={() => {
+                  setSlashPopup((prev) =>
+                    prev?.orderId === activeOrder.id && prev.field === "description" ? null : prev,
+                  );
+                  void saveNotes(activeOrder);
+                }}
+              />
+            )}
+          </div>
+
+          <div className="drawer-field">
+            <div className="drawer-field-head">
+              <label htmlFor={`drawer-imp-${activeOrder.id}`}>
+                复盘改进 <span className="muted">（可输入 /失败原因 打标）</span>
+              </label>
+            </div>
+            {activeLocked ? (
+              <div className={activeOrder.improvement.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
+                {activeOrder.improvement.trim() || "—"}
+              </div>
+            ) : (
+              <textarea
+                id={`drawer-imp-${activeOrder.id}`}
+                ref={(el) => {
+                  drawerFieldRefs.current.improvement = el;
+                }}
+                rows={3}
+                placeholder="下次如何改进？（输入 /失败原因 选词并自动归类）"
+                value={getNoteValue(activeOrder, "improvement")}
+                onChange={(event) => handleNoteChange(activeOrder, "improvement", event.target)}
+                onClick={(event) =>
+                  syncSlashAtCursor(activeOrder, "improvement", event.currentTarget.value, event.currentTarget)
+                }
+                onKeyUp={(event) => {
+                  if (
+                    event.key !== "ArrowDown" &&
+                    event.key !== "ArrowUp" &&
+                    event.key !== "Enter" &&
+                    event.key !== "Escape" &&
+                    event.key !== "Tab"
+                  ) {
+                    syncSlashAtCursor(activeOrder, "improvement", event.currentTarget.value, event.currentTarget);
+                  }
+                }}
+                onKeyDown={(event) => handleNoteKeyDown(activeOrder, "improvement", event)}
+                onBlur={() => {
+                  setSlashPopup((prev) =>
+                    prev?.orderId === activeOrder.id && prev.field === "improvement" ? null : prev,
+                  );
+                  void saveNotes(activeOrder);
+                }}
+              />
+            )}
+          </div>
+        </div>
+      </section>
+      </>
+    ) : null}
+    </div>
+    {chartMounted ? (
       <>
       {chartOpen ? (
         <div
@@ -2806,7 +3385,38 @@ export default function Journal({
       >
         <header>
           <div className="chart-drawer-meta">
-            {activeOrder ? (
+            {activeSessionView ? (
+              <>
+                <span className="session-chart-badge">时段全部</span>
+                <span>{activeSessionView.session.label}</span>
+                <span className="muted">{activeSessionView.session.timeRangeText}</span>
+                {activeSessionView.symbolBuckets.length > 1 ? (
+                  <span className="session-sym-switch" role="group" aria-label="切换时段内品种">
+                    {activeSessionView.symbolBuckets.map((bucket) => (
+                      <button
+                        key={bucket.symbol}
+                        type="button"
+                        className={
+                          bucket.symbol === activeSessionView.activeSymbol
+                            ? "session-sym-btn is-active"
+                            : "session-sym-btn"
+                        }
+                        onClick={() => openSessionAll(activeSessionView.session, bucket.symbol)}
+                      >
+                        {bucket.symbol} {bucket.orders.length}笔
+                      </button>
+                    ))}
+                  </span>
+                ) : (
+                  <span className="sym-chip">
+                    {activeSessionView.activeSymbol} · {activeSessionView.orders.length} 笔
+                  </span>
+                )}
+                <span className={moneyClass(activeSessionView.totalProfit)}>
+                  {formatSignedMoney(activeSessionView.totalProfit)}
+                </span>
+              </>
+            ) : activeOrder ? (
               <>
                 <span>
                   #{activeOrder.tradeNumber} {activeOrder.symbol} {sideLabel(activeOrder.side)}
@@ -2851,8 +3461,12 @@ export default function Journal({
                   🚩 红牌
                 </button>
                 {activeLocked ? (
-                  <span className="archived-tag">
-                    {activeOrder.reviewGrade === "skip_be" ? "打平跳过" : "已归档"}
+                  <span
+                    className={
+                      isSkippedGrade(activeOrder.reviewGrade) ? "archived-tag is-skipped" : "archived-tag"
+                    }
+                  >
+                    {archivedLabel(activeOrder.reviewGrade)}
                   </span>
                 ) : null}
               </>
@@ -2861,7 +3475,13 @@ export default function Journal({
             )}
           </div>
           <div className="chart-drawer-actions">
-            {activeOrder ? (
+            {activeSessionView ? (
+              activeOrder ? (
+                <button type="button" onClick={() => setSessionChartView(null)}>
+                  回到单笔
+                </button>
+              ) : null
+            ) : activeOrder ? (
               <>
                 <button
                   type="button"
@@ -2939,7 +3559,7 @@ export default function Journal({
             <button type="button" onClick={() => setChartOpen(false)}>关闭</button>
           </div>
         </header>
-        {activeOrder && activeEfficiency ? (
+        {!activeSessionView && activeOrder && activeEfficiency ? (
           <div className="drawer-efficiency-bar" aria-label="持仓效率与风险指标">
             <span className="eff-metric">
               持仓 <strong>{activeEfficiency.durationLabel}</strong>
@@ -2969,318 +3589,16 @@ export default function Journal({
           title="这笔订单的图表"
           src="/chart/static/market_chart.html"
           onLoad={() => {
-            if (activeOrder) postTrade(activeOrder);
+            if (activeSessionView && activeSessionView.orders.length > 0) {
+              postTradesList(activeSessionView.orders);
+            } else if (activeOrder) {
+              postTrade(activeOrder);
+            }
           }}
         />
-        {activeOrder && reviewPanelOpen ? (
-          <>
-          <div
-            className="drawer-resize-y"
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="上下拖动调整图表与复盘区高度"
-            title="上下拖动调整图表与复盘输入区高度（双击恢复默认）"
-            onMouseDown={startResizeY}
-            onDoubleClick={() => {
-              setReviewPanelHeight(360);
-              try { localStorage.removeItem("journal-review-height"); } catch { /* ignore */ }
-              requestAnimationFrame(notifyChartResize);
-            }}
-          />
-          <section
-            className="drawer-review-panel"
-            style={{ height: reviewPanelHeight }}
-            aria-label="当前订单复盘编辑"
-          >
-            <div className="drawer-dict-row">
-              <div
-                className={
-                  trendErrorOrderId === activeOrder.id && !activeOrder.trendAlignment
-                    ? "drawer-trend-group is-error"
-                    : "drawer-trend-group"
-                }
-              >
-                <span className="drawer-dict-label">
-                  顺/逆势
-                  <span className="required-star" title="确认归档前必选">*</span>
-                </span>
-                <div className="trend-segmented" role="group" aria-label="顺势或逆势">
-                  <button
-                    type="button"
-                    disabled={activeLocked}
-                    className={
-                      activeOrder.trendAlignment === "with_trend" ? "trend-btn is-with is-active" : "trend-btn is-with"
-                    }
-                    onClick={() => void setTrendAlignment(activeOrder, "with_trend")}
-                  >
-                    顺势
-                  </button>
-                  <button
-                    type="button"
-                    disabled={activeLocked}
-                    className={
-                      activeOrder.trendAlignment === "counter_trend"
-                        ? "trend-btn is-counter is-active"
-                        : "trend-btn is-counter"
-                    }
-                    onClick={() => void setTrendAlignment(activeOrder, "counter_trend")}
-                  >
-                    逆势
-                  </button>
-                </div>
-              </div>
-              {dictGroups.map((group) => {
-                const tags = (activeOrder.customFields ?? {})[group.id] ?? [];
-                const isPickerOpen = openDictPicker?.groupId === group.id;
-                return (
-                  <div key={group.id} className="drawer-dict-group">
-                    <span className="drawer-dict-label" title={`在下方输入框输入 /${group.trigger} 也可快速选用`}>
-                      {group.name}
-                    </span>
-                    <div className="dict-tags">
-                      {tags.map((tag) => (
-                        <span key={tag} className="dict-tag">
-                          <span>{tag}</span>
-                          {!activeLocked ? (
-                            <button
-                              type="button"
-                              className="dict-tag-remove"
-                              aria-label={`移除 ${tag}`}
-                              onClick={() => void removeCustomTag(activeOrder, group.id, tag)}
-                            >
-                              ×
-                            </button>
-                          ) : null}
-                        </span>
-                      ))}
-                      {activeLocked && tags.length === 0 ? <span className="muted">—</span> : null}
-                      {!activeLocked && group.items.length > 0 ? (
-                        <button
-                          type="button"
-                          className={isPickerOpen ? "dict-picker-trigger is-open" : "dict-picker-trigger"}
-                          aria-expanded={isPickerOpen}
-                          onClick={(event) => {
-                            if (isPickerOpen) {
-                              setOpenDictPicker(null);
-                              return;
-                            }
-                            const r = event.currentTarget.getBoundingClientRect();
-                            setOpenDictPicker({
-                              groupId: group.id,
-                              rect: { top: r.top, bottom: r.bottom, left: r.left },
-                            });
-                          }}
-                        >
-                          {group.multiSelect ? "+ 多选" : "+ 选择"}
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-              <Link href="/dictionary" className="drawer-dict-link">
-                维护字典 →
-              </Link>
-              <button
-                type="button"
-                className="drawer-promote-btn"
-                disabled={promotingStudy}
-                title="将该笔复盘文字与 K 线截图一键沉淀到「学习资料库」"
-                onClick={() => void promoteOrderToStudy(activeOrder)}
-              >
-                {promotingStudy ? "沉淀中…" : "📚 沉淀学习库"}
-              </button>
-            </div>
-
-            {activeShots.length > 0 ? (
-              <div className="drawer-screenshots-strip" aria-label="已保存 K 线截图">
-                <span className="drawer-dict-label">K 线截图</span>
-                <div className="drawer-shot-list">
-                  {activeShots.map((file) => (
-                    <div key={file} className="drawer-shot-thumb">
-                      <button
-                        type="button"
-                        className="drawer-shot-open"
-                        title="点击查看大图"
-                        onClick={() => setLightboxShot(file)}
-                      >
-                        <img src={`/api/screenshots/${encodeURIComponent(file)}`} alt={`#${activeOrder.tradeNumber} K 线截图`} />
-                      </button>
-                      <button
-                        type="button"
-                        className="drawer-shot-del"
-                        aria-label="删除截图"
-                        title="删除截图"
-                        onClick={() => void deleteOrderScreenshot(activeOrder, file)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            <div className="drawer-notes-grid">
-              <div className="drawer-field is-full">
-                <div className="drawer-field-head">
-                  <label htmlFor={`drawer-bg-${activeOrder.id}`}>
-                    市场背景 <span className="muted">（大周期位置 + 小周期结构，如：5m到MM / 1m抛售高潮触EMA）</span>
-                  </label>
-                  {!activeLocked ? (
-                    <button
-                      type="button"
-                      className="copy-prev-btn"
-                      disabled={!activeHasPrevSource}
-                      title={
-                        activeFallbackPrev
-                          ? `复制 #${activeFallbackPrev.tradeNumber} 的市场背景：${activeFallbackPrev.background}`
-                          : activePrevVisible
-                            ? `复制上一行（#${activePrevVisible.tradeNumber}）的市场背景`
-                            : "当前是第一行，没有可沿用的上一行"
-                      }
-                      onClick={() => void copyPrevBackground(activeOrder, activePrevVisible)}
-                    >
-                      沿用上行
-                    </button>
-                  ) : null}
-                </div>
-                {activeLocked ? (
-                  <div className={activeOrder.background.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
-                    {activeOrder.background.trim() || "—"}
-                  </div>
-                ) : (
-                  <textarea
-                    id={`drawer-bg-${activeOrder.id}`}
-                    ref={(el) => {
-                      drawerFieldRefs.current.background = el;
-                    }}
-                    rows={2}
-                    placeholder="填写客观市场背景（支持输入 / 触发字典词条）"
-                    value={getNoteValue(activeOrder, "background")}
-                    onChange={(event) => handleNoteChange(activeOrder, "background", event.target)}
-                    onClick={(event) =>
-                      syncSlashAtCursor(activeOrder, "background", event.currentTarget.value, event.currentTarget)
-                    }
-                    onKeyUp={(event) => {
-                      if (
-                        event.key !== "ArrowDown" &&
-                        event.key !== "ArrowUp" &&
-                        event.key !== "Enter" &&
-                        event.key !== "Escape" &&
-                        event.key !== "Tab"
-                      ) {
-                        syncSlashAtCursor(activeOrder, "background", event.currentTarget.value, event.currentTarget);
-                      }
-                    }}
-                    onKeyDown={(event) => handleNoteKeyDown(activeOrder, "background", event)}
-                    onBlur={() => {
-                      setSlashPopup((prev) =>
-                        prev?.orderId === activeOrder.id && prev.field === "background" ? null : prev,
-                      );
-                      void saveNotes(activeOrder);
-                    }}
-                  />
-                )}
-              </div>
-
-              <div className="drawer-field">
-                <div className="drawer-field-head">
-                  <label htmlFor={`drawer-desc-${activeOrder.id}`}>
-                    入场依据 <span className="muted">（下单理由；支持 /形态 /阶段）</span>
-                  </label>
-                </div>
-                {activeLocked ? (
-                  <div className={activeOrder.description.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
-                    {activeOrder.description.trim() || "—"}
-                  </div>
-                ) : (
-                  <textarea
-                    id={`drawer-desc-${activeOrder.id}`}
-                    ref={(el) => {
-                      drawerFieldRefs.current.description = el;
-                    }}
-                    rows={3}
-                    placeholder="当时为什么点下单？（支持输入 / 触发字典）"
-                    value={getNoteValue(activeOrder, "description")}
-                    onChange={(event) => handleNoteChange(activeOrder, "description", event.target)}
-                    onClick={(event) =>
-                      syncSlashAtCursor(activeOrder, "description", event.currentTarget.value, event.currentTarget)
-                    }
-                    onKeyUp={(event) => {
-                      if (
-                        event.key !== "ArrowDown" &&
-                        event.key !== "ArrowUp" &&
-                        event.key !== "Enter" &&
-                        event.key !== "Escape" &&
-                        event.key !== "Tab"
-                      ) {
-                        syncSlashAtCursor(activeOrder, "description", event.currentTarget.value, event.currentTarget);
-                      }
-                    }}
-                    onKeyDown={(event) => handleNoteKeyDown(activeOrder, "description", event)}
-                    onBlur={() => {
-                      setSlashPopup((prev) =>
-                        prev?.orderId === activeOrder.id && prev.field === "description" ? null : prev,
-                      );
-                      void saveNotes(activeOrder);
-                    }}
-                  />
-                )}
-              </div>
-
-              <div className="drawer-field">
-                <div className="drawer-field-head">
-                  <label htmlFor={`drawer-imp-${activeOrder.id}`}>
-                    复盘改进 <span className="muted">（可输入 /失败原因 打标）</span>
-                  </label>
-                </div>
-                {activeLocked ? (
-                  <div className={activeOrder.improvement.trim() ? "drawer-note-readonly" : "drawer-note-readonly is-empty"}>
-                    {activeOrder.improvement.trim() || "—"}
-                  </div>
-                ) : (
-                  <textarea
-                    id={`drawer-imp-${activeOrder.id}`}
-                    ref={(el) => {
-                      drawerFieldRefs.current.improvement = el;
-                    }}
-                    rows={3}
-                    placeholder="下次如何改进？（输入 /失败原因 选词并自动归类）"
-                    value={getNoteValue(activeOrder, "improvement")}
-                    onChange={(event) => handleNoteChange(activeOrder, "improvement", event.target)}
-                    onClick={(event) =>
-                      syncSlashAtCursor(activeOrder, "improvement", event.currentTarget.value, event.currentTarget)
-                    }
-                    onKeyUp={(event) => {
-                      if (
-                        event.key !== "ArrowDown" &&
-                        event.key !== "ArrowUp" &&
-                        event.key !== "Enter" &&
-                        event.key !== "Escape" &&
-                        event.key !== "Tab"
-                      ) {
-                        syncSlashAtCursor(activeOrder, "improvement", event.currentTarget.value, event.currentTarget);
-                      }
-                    }}
-                    onKeyDown={(event) => handleNoteKeyDown(activeOrder, "improvement", event)}
-                    onBlur={() => {
-                      setSlashPopup((prev) =>
-                        prev?.orderId === activeOrder.id && prev.field === "improvement" ? null : prev,
-                      );
-                      void saveNotes(activeOrder);
-                    }}
-                  />
-                )}
-              </div>
-            </div>
-          </section>
-          </>
-        ) : null}
       </aside>
       </>
-      );
-    })() : null}
+    ) : null}
     {importModal ? (
       <ImportConflictModal
         state={importModal}
